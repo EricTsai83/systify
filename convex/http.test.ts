@@ -9,6 +9,7 @@ const modules = import.meta.glob("./**/*.ts");
 
 const GITHUB_WEBHOOK_SECRET_ENV = "GITHUB_APP_WEBHOOK_SECRET";
 const DAYTONA_SIGNING_SECRET_ENV = "DAYTONA_WEBHOOK_SIGNING_SECRET";
+const FAKE_SIGNING_SECRET = `whsec_${btoa("fake-daytona-secret-for-tests")}`;
 const RETURN_TO_ALLOWLIST_ENV = "ALLOWED_RETURN_TO_ORIGINS";
 
 const originalGitHubWebhookSecret = process.env[GITHUB_WEBHOOK_SECRET_ENV];
@@ -44,8 +45,8 @@ async function computeGitHubSignature(secret: string, body: string): Promise<str
   return "sha256=" + Array.from(new Uint8Array(signatureBytes), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function makeDaytonaWebhookRequest(signingSecret: string, rawBody: string, overrides?: Record<string, string>) {
-  const webhook = new Webhook(signingSecret);
+function makeDaytonaWebhookRequest(rawBody: string, overrides?: Record<string, string>) {
+  const webhook = new Webhook(FAKE_SIGNING_SECRET);
   const messageId = "msg_daytona_http_test";
   const timestamp = new Date();
   const signature = webhook.sign(messageId, timestamp, rawBody);
@@ -161,7 +162,7 @@ describe("POST /api/github/webhook", () => {
 
 describe("POST /api/daytona/webhook", () => {
   test("rejects a request with an invalid Svix signature", async () => {
-    process.env[DAYTONA_SIGNING_SECRET_ENV] = "whsec_ZmFrZS1zZWNyZXQtZm9yLXRlc3RzLW9ubHk=";
+    process.env[DAYTONA_SIGNING_SECRET_ENV] = FAKE_SIGNING_SECRET;
     const t = convexTest(schema, modules);
     const rawBody = JSON.stringify({
       event: "sandbox.created",
@@ -172,7 +173,7 @@ describe("POST /api/daytona/webhook", () => {
       createdAt: "2026-04-23T12:00:00.000Z",
     });
 
-    const requestInit = makeDaytonaWebhookRequest(process.env[DAYTONA_SIGNING_SECRET_ENV], rawBody, {
+    const requestInit = makeDaytonaWebhookRequest(rawBody, {
       "svix-signature": "v1,not-a-real-signature",
     });
 
@@ -183,8 +184,7 @@ describe("POST /api/daytona/webhook", () => {
   });
 
   test("accepts a validly signed event and records the webhook event row", async () => {
-    const signingSecret = "whsec_ZmFrZS1zZWNyZXQtZm9yLXRlc3RzLW9ubHk=";
-    process.env[DAYTONA_SIGNING_SECRET_ENV] = signingSecret;
+    process.env[DAYTONA_SIGNING_SECRET_ENV] = FAKE_SIGNING_SECRET;
     const t = convexTest(schema, modules);
     const rawBody = JSON.stringify({
       event: "sandbox.created",
@@ -195,7 +195,7 @@ describe("POST /api/daytona/webhook", () => {
       createdAt: "2026-04-23T12:00:00.000Z",
     });
 
-    const requestInit = makeDaytonaWebhookRequest(signingSecret, rawBody);
+    const requestInit = makeDaytonaWebhookRequest(rawBody);
 
     const response = await t.fetch("/api/daytona/webhook", requestInit);
 
