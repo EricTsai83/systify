@@ -34,6 +34,8 @@ export type FeatureAccess = {
 };
 
 export type ViewerAccess = {
+  demoExpiresAt?: number | null;
+  demoExpired?: boolean;
   ownerTokenIdentifier: string;
   email: string | null;
   plan: AccessPlan;

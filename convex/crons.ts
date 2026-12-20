@@ -1,5 +1,6 @@
 import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
+import { isRetentionEnabled } from "./lib/demoPolicy";
 
 const crons = cronJobs();
 
@@ -58,5 +59,10 @@ crons.interval(
   internal.chat.archiveState.repairArchivedThreadScopes,
   {},
 );
+
+// Discover signups that never reached the app and recover interrupted deletions.
+if (isRetentionEnabled()) {
+  crons.interval("reconcile demo accounts", { hours: 1 }, internal.demoRetention.reconcile, {});
+}
 
 export default crons;

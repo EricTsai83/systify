@@ -4,6 +4,7 @@ import { nanoid } from "nanoid";
 import type { Doc, Id } from "../_generated/dataModel";
 import { mutation, query, type QueryCtx } from "../_generated/server";
 import { requireViewerIdentity } from "../lib/auth";
+import { demoDeadline } from "../lib/demoPolicy";
 import { isOwnedBy } from "../lib/ownedDocs";
 import { requireActiveOwnedThread } from "./threadAccess";
 
@@ -37,7 +38,10 @@ async function activeShareForToken(
     .query("threadShares")
     .withIndex("by_token", (q) => q.eq("token", args.token))
     .unique();
-  return share && isActiveShare(share, args.now) ? share : null;
+  if (!share || !isActiveShare(share, args.now)) return null;
+  const expires = await demoDeadline(ctx, share.ownerTokenIdentifier);
+  if (expires === null || (expires !== undefined && expires <= args.now)) return null;
+  return share;
 }
 
 async function repositoryLabelForThread(
@@ -174,7 +178,8 @@ export const createOrGetThreadShare = mutation({
         continue;
       }
       const createdAt = now;
-      const expiresAt = now + THREAD_SHARE_EXPIRY_MS;
+      const deadline = await demoDeadline(ctx, identity.tokenIdentifier);
+      const expiresAt = Math.min(now + THREAD_SHARE_EXPIRY_MS, deadline ?? Infinity);
       const shareId = await ctx.db.insert("threadShares", {
         ownerTokenIdentifier: identity.tokenIdentifier,
         threadId: args.threadId,

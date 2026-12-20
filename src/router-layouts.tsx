@@ -127,7 +127,15 @@ export function ProtectedLayout() {
   const location = useLocation();
   const attemptedPath = `${location.pathname}${location.search}${location.hash}`;
   const viewerAccess = useViewerAccess({ enabled: !isLoading && isAuthenticated });
-  const isDemo = isDemoMode(viewerAccess);
+  const expiresAt = viewerAccess?.demoExpiresAt;
+  const isDemo = typeof expiresAt === "number" || isDemoMode(viewerAccess);
+  const expired = viewerAccess?.demoExpired;
+  const { signOut } = useAuth();
+  useEffect(() => {
+    if (typeof expiresAt !== "number") return;
+    const timer = window.setTimeout(() => void signOut(), expired ? 0 : Math.max(0, expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [expiresAt, expired, signOut]);
   const demoBannerRef = useRef<HTMLDivElement | null>(null);
   useDemoBannerViewportOffset(isDemo, demoBannerRef);
 
@@ -156,6 +164,10 @@ export function ProtectedLayout() {
     return <Navigate to={LANDING_PATH} replace />;
   }
 
+  if (!viewerAccess || expiresAt === null || expired) {
+    return <AuthLoadingScreen />;
+  }
+
   // SidebarProvider lives here, above the route Outlet, so it stays mounted
   // across protected-route navigation. With it inside each page, navigating
   // from a page that renders Sidebar (/chat, /discuss, /library) into one
@@ -166,7 +178,7 @@ export function ProtectedLayout() {
   return (
     <SidebarProvider>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {isDemo ? <DemoModeBanner ref={demoBannerRef} /> : null}
+        {isDemo ? <DemoModeBanner ref={demoBannerRef} expiresAt={expiresAt} /> : null}
         <Suspense fallback={<RouteLoadingScreen description="Loading your chat." />}>
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <Outlet />
@@ -217,7 +229,7 @@ function useDemoBannerViewportOffset(isActive: boolean, bannerRef: RefObject<HTM
   }, [isActive, bannerRef]);
 }
 
-const DemoModeBanner = forwardRef<HTMLDivElement>(function DemoModeBanner(_, ref) {
+const DemoModeBanner = forwardRef<HTMLDivElement, { expiresAt?: number }>(function DemoModeBanner({ expiresAt }, ref) {
   return (
     <div
       ref={ref}
@@ -231,8 +243,14 @@ const DemoModeBanner = forwardRef<HTMLDivElement>(function DemoModeBanner(_, ref
             <span>Demo Mode</span>
           </div>
           <p className="min-w-0 text-xs font-medium leading-5 text-muted-foreground sm:text-center">
-            Cost-incurring features are disabled, including messages, live source sessions, Design Docs generation,
-            premium models, high reasoning, and embedding-backed indexing.
+            {expiresAt !== undefined ? (
+              <>
+                Your demo account and data will be deleted 24 hours after signup, on{" "}
+                {new Date(expiresAt).toLocaleString()}. Continued use won’t extend this deadline.
+              </>
+            ) : (
+              "Cost-incurring features are disabled, including messages, live source sessions, Design Docs generation, premium models, high reasoning, and embedding-backed indexing."
+            )}
           </p>
         </div>
       </div>

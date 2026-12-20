@@ -17,6 +17,13 @@ export function useViewerAccess(options: { enabled?: boolean } = {}) {
       return;
     }
     const ownerTokenIdentifier = viewerAccess.ownerTokenIdentifier;
+    if (viewerAccess.demoExpiresAt === null) {
+      void ensureSelf({}).catch(() => {
+        /* The loading screen offers a retry. */
+      });
+      return;
+    }
+    if (viewerAccess.demoExpired) return;
     if (
       ensuredOwnerTokenIdentifiers.has(ownerTokenIdentifier) ||
       ensuringOwnerTokenIdentifiers.has(ownerTokenIdentifier)
