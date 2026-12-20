@@ -79,7 +79,7 @@ Before running Systify locally, make sure you have:
 
 - Bun 1.3+
 - A Convex deployment
-- A WorkOS application
+- Separate WorkOS environments for development and production. The production demo deletes accounts [24 hours after signup](#24-hour-account-lifetime).
 - A GitHub App with installation access to the repositories you want to import
 - A Daytona account and API key
 - An OpenAI API key for the default model-backed chat path; optionally an Anthropic API key for Claude models
@@ -115,8 +115,11 @@ Common runtime variables:
 
 - WorkOS
   - `WORKOS_CLIENT_ID`
+  - `WORKOS_API_KEY` from the same WorkOS environment. The production demo needs permission to list, read, and delete users.
 - GitHub App
   - `GITHUB_APP_ID`
+  - `GITHUB_APP_CLIENT_ID`
+  - `GITHUB_APP_CLIENT_SECRET`
   - `GITHUB_APP_SLUG`
   - `GITHUB_APP_PRIVATE_KEY`
   - `GITHUB_APP_WEBHOOK_SECRET`
@@ -151,6 +154,20 @@ Optional rate-limit and lease overrides are also supported:
 
 The fully annotated example lives in `.env.example`.
 
+#### 24-hour account lifetime
+
+**Only the production demo expires accounts.** Development, local, and preview deployments keep account data and ignore pending account deletion jobs. Existing cleanup schedules for temporary resources such as sandboxes and OAuth states are unchanged.
+
+The backend matches Convex's system-provided `CONVEX_CLOUD_URL` against `PRODUCTION_URL` in [demoPolicy.ts](convex/lib/demoPolicy.ts). If you move the production demo, update that constant and its tests. Other deployments, including forks, default to no account expiration.
+
+**Use a dedicated production WorkOS environment.** Cleanup includes every account in that environment, including yours, internal accounts, and people who never completed the sign-in callback. Existing accounts older than 24 hours are eligible for permanent deletion on the first sweep.
+
+WorkOS `created_at` sets the deadline. Activity and new sessions do not extend it. At expiry Systify blocks new operations and shared links, removes account data in batches, then deletes the WorkOS account. The hourly reconciliation catches missed signups and retries interrupted jobs. Check `demoRetention` failures and overdue `demoAccounts.retryAt` rows in the Convex dashboard.
+
+Signing up again creates a new free account. Previous permissions and content do not carry over.
+
+Cleanup covers live Systify records, including the GitHub connection stored in Convex. It does not modify upstream GitHub repositories, uninstall GitHub Apps, or erase offline browser data, infrastructure logs, or provider backups.
+
 ### 4. Start the app
 
 ```bash
@@ -174,7 +191,17 @@ When wiring external services, these are the main endpoints:
 - GitHub App webhook: `https://<your-convex-site>/api/github/webhook`
 - Daytona webhook: `https://<your-convex-site>/api/daytona/webhook`
 
-For GitHub App installation, the frontend sends its current origin when the install flow starts. The Convex callback stores that origin in OAuth state and redirects back to it after installation when possible. If GitHub calls back without a usable state, the endpoint returns an explicit error instead of guessing a frontend URL. If the installation succeeds but no return target is available, the endpoint renders a small success page telling the user to return to Systify manually.
+### GitHub App installation and authorization
+
+In the [GitHub App registration](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration), configure both fields for the same deployment. Use the Convex HTTP actions origin ending in `.convex.site`.
+
+1. Under **Identifying and authorizing users**, add `https://<deployment>.convex.site/api/github/callback` as a **Callback URL**. Leave **Request user authorization (OAuth) during installation** unchecked.
+2. Under **Post installation**, set **Setup URL** to the same address. Save changes.
+3. Start a fresh **Install GitHub App** flow from Systify. The state expires after 10 minutes.
+
+GitHub first sends the installation ID to the Setup URL. Systify then requests user authorization to verify access to that installation. GitHub returns the authorization code to the Callback URL. If GitHub reports “This GitHub App must be configured with a callback URL”, check the first field even if installation succeeded. Make sure the app slug, app ID, OAuth client ID, and client secret all belong to that registration.
+
+Systify stores the frontend origin in OAuth state and redirects back to it after verification. The WorkOS redirect URI and the GitHub webhook have separate endpoints.
 
 For Daytona, configure Svix signing on the webhook endpoint and store the signing secret in `DAYTONA_WEBHOOK_SIGNING_SECRET`. `DAYTONA_WEBHOOK_ORGANIZATION_ID` can be used as an additional allowlist check.
 

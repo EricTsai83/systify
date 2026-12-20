@@ -1,3 +1,4 @@
+import { assertDemoAccess } from "./lib/demoPolicy";
 import { v } from "convex/values";
 import { query, mutation, internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
@@ -23,6 +24,7 @@ export const getGitHubConnectionStatus = query({
       };
     }
 
+    await assertDemoAccess(ctx, identity.tokenIdentifier);
     const currentInstallations = await getCurrentInstallationsForOwner(ctx, identity.tokenIdentifier);
     const activeInstallation = currentInstallations.find((installation) => installation.status === "active");
     const suspendedInstallation = currentInstallations.find((installation) => installation.status === "suspended");
@@ -70,6 +72,7 @@ export const createOAuthState = internalMutation({
     githubCodeChallenge: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    await assertDemoAccess(ctx, args.ownerTokenIdentifier);
     const now = Date.now();
     await ctx.db.insert("githubOAuthStates", {
       state: args.state,
@@ -318,6 +321,7 @@ export const saveInstallation = internalMutation({
     repositorySelection: v.union(v.literal("all"), v.literal("selected")),
   },
   handler: async (ctx, args) => {
+    await assertDemoAccess(ctx, args.ownerTokenIdentifier);
     const currentInstallationRows = await getCurrentInstallationsForInstallationId(ctx, args.installationId);
 
     const foreignCurrent = currentInstallationRows.find(

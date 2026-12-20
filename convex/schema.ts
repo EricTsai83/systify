@@ -216,6 +216,15 @@ const scopedModelPreference = v.object({
 });
 
 export default defineSchema({
+  // Independent of profiles so the deletion job survives local account removal.
+  demoAccounts: defineTable({
+    tokenIdentifier: v.string(),
+    expiresAt: v.optional(v.number()),
+    retryAt: v.number(),
+  })
+    .index("by_tokenIdentifier", ["tokenIdentifier"])
+    .index("by_retryAt", ["retryAt"]),
+
   userAccessProfiles: defineTable({
     ownerTokenIdentifier: v.string(),
     email: v.optional(v.string()),
@@ -365,6 +374,7 @@ export default defineSchema({
     lastUsedAt: v.optional(v.number()),
     lastErrorMessage: v.optional(v.string()),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_repositoryId", ["repositoryId"])
     .index("by_remoteId", ["remoteId"])
     .index("by_status_and_ttlExpiresAt", ["status", "ttlExpiresAt"]),
@@ -596,6 +606,7 @@ export default defineSchema({
      */
     kindRunId: v.optional(v.id("systemDesignKindRuns")),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_repositoryId", ["repositoryId"])
     .index("by_repositoryId_and_kind", ["repositoryId", "kind"])
     .index("by_repo_kind_commit_provider_model_promptVersion", [
@@ -635,6 +646,7 @@ export default defineSchema({
     createdAt: v.number(),
     jobId: v.optional(v.id("jobs")),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_artifactId", ["artifactId"])
     .index("by_artifactId_and_version", ["artifactId", "version"]),
 
@@ -685,6 +697,7 @@ export default defineSchema({
     discardedAt: v.optional(v.number()),
     errorMessage: v.optional(v.string()),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_repositoryId_and_status", ["repositoryId", "status"])
     .index("by_threadId", ["threadId"])
     .index("by_jobId", ["jobId"])
@@ -797,6 +810,7 @@ export default defineSchema({
     isImportant: v.boolean(),
     summary: v.optional(v.string()),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_repositoryId_and_path", ["repositoryId", "path"])
     .index("by_repositoryId_and_parentPath", ["repositoryId", "parentPath"])
     .index("by_importId", ["importId"])
@@ -817,6 +831,7 @@ export default defineSchema({
     summary: v.string(),
     content: v.string(),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_repositoryId_and_path", ["repositoryId", "path"])
     .index("by_repositoryId_and_chunkKind", ["repositoryId", "chunkKind"])
     .index("by_fileId_and_chunkIndex", ["fileId", "chunkIndex"])
@@ -1460,6 +1475,7 @@ export default defineSchema({
     reasoningStartedAt: v.optional(v.number()),
     reasoningEndedAt: v.optional(v.number()),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_threadId", ["threadId"])
     .index("by_assistantMessageId", ["assistantMessageId"])
     .index("by_jobId", ["jobId"]),
@@ -1708,6 +1724,7 @@ export default defineSchema({
     expiresAt: v.number(),
     consumed: v.boolean(),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_state", ["state"])
     .index("by_expiresAt", ["expiresAt"]),
 
@@ -1751,6 +1768,7 @@ export default defineSchema({
     summary: v.optional(v.string()),
     embedding: v.optional(v.array(v.float64())),
   })
+    .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
     .index("by_artifactId_and_chunkIndex", ["artifactId", "chunkIndex"])
     .index("by_repositoryId", ["repositoryId"])
     .vectorIndex("by_embedding", {

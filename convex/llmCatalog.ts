@@ -24,6 +24,7 @@
  */
 
 import { v } from "convex/values";
+import { assertDemoAccess } from "./lib/demoPolicy";
 import { query, type QueryCtx } from "./_generated/server";
 import {
   isUserPickableModel,
@@ -85,6 +86,7 @@ export type PickableModelEntry = ModelCatalogEntry & {
 
 async function getOptionalViewerModelPreferences(ctx: QueryCtx): Promise<UserModelPreferences> {
   const identity = await ctx.auth.getUserIdentity();
+  if (identity) await assertDemoAccess(ctx, identity.tokenIdentifier);
   return identity ? await loadViewerModelPreferences(ctx, identity.tokenIdentifier) : normalizeModelPreferences(null);
 }
 

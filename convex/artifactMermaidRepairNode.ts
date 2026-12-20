@@ -1,6 +1,7 @@
 "use node";
 
 import { v } from "convex/values";
+import { requireViewerIdentity } from "./lib/auth";
 import { internal } from "./_generated/api";
 import { action } from "./_generated/server";
 import type { ApplyMermaidRepairResult, MermaidRepairContext } from "./artifactMermaidRepair";
@@ -29,10 +30,7 @@ export const repairArtifactMermaidBlock = action({
     error: v.string(),
   },
   handler: async (ctx, args): Promise<ApplyMermaidRepairResult> => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) {
-      throw new Error("You must sign in to repair diagrams.");
-    }
+    const identity = await requireViewerIdentity(ctx, "You must sign in to repair diagrams.");
     if (args.chart.length > MERMAID_REPAIR_CHART_MAX_CHARS) {
       throw new Error(`Diagram source must be at most ${MERMAID_REPAIR_CHART_MAX_CHARS} characters.`);
     }

@@ -19,7 +19,9 @@ const repolessShellMock = vi.hoisted(() => ({
   lastThreadId: null as ThreadId | null,
 }));
 const viewerAccessMock = vi.hoisted(() => ({
-  value: undefined as { ownerTokenIdentifier: string; plan: "free" | "internal" } | undefined,
+  value: { ownerTokenIdentifier: "user|test", plan: "internal" } as
+    | { ownerTokenIdentifier: string; plan: "free" | "internal"; demoExpiresAt?: number | null }
+    | undefined,
 }));
 const convexConnectionStateMock = vi.hoisted(() => ({
   value: {
@@ -153,7 +155,7 @@ describe("App auth token failures", () => {
     workosAuthMock.signOut.mockReset();
     repolessShellMock.mountCount = 0;
     repolessShellMock.lastThreadId = null;
-    viewerAccessMock.value = undefined;
+    viewerAccessMock.value = { ownerTokenIdentifier: "user|test", plan: "internal" };
     convexConnectionStateMock.value = {
       hasInflightRequests: false,
       isWebSocketConnected: true,
@@ -289,6 +291,7 @@ describe("App auth token failures", () => {
   });
 
   test("does not flash the demo banner while protected-route access is loading", async () => {
+    viewerAccessMock.value = undefined;
     function useAuth() {
       return {
         isLoading: false,
@@ -299,11 +302,21 @@ describe("App auth token failures", () => {
 
     renderWithAuth(useAuth, ["/chat"]);
 
-    expect(await screen.findByText("chat page")).toBeInTheDocument();
+    expect(await screen.findByText("Restoring workspace")).toBeInTheDocument();
+    expect(screen.queryByText("chat page")).not.toBeInTheDocument();
     expect(screen.queryByText("Demo Mode")).not.toBeInTheDocument();
   });
 
-  test("does not show the demo banner for internal access", async () => {
+  test.each(["free", "internal"] as const)("shows the deletion deadline for %s accounts", async (plan) => {
+    viewerAccessMock.value = { ownerTokenIdentifier: "user|guest", plan, demoExpiresAt: Date.now() + 60_000 };
+    renderWithAuth(
+      () => ({ isLoading: false, user: { id: "user_guest" }, getAccessToken: getAccessTokenMock }),
+      ["/chat"],
+    );
+    expect(await screen.findByText(/deleted 24 hours after signup/)).toBeInTheDocument();
+  });
+
+  test("does not show a demo banner for an internal session without a deadline", async () => {
     viewerAccessMock.value = { ownerTokenIdentifier: "user|internal", plan: "internal" };
 
     function useAuth() {

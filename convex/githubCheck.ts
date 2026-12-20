@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { requireViewerIdentity } from "./lib/auth";
 import { internal } from "./_generated/api";
 import { action, internalMutation, internalQuery } from "./_generated/server";
 import { assertFeatureAccess } from "./lib/entitlements";
@@ -20,8 +21,7 @@ export const checkForUpdates = action({
     repositoryId: v.id("repositories"),
   },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("Not authenticated.");
+    const identity = await requireViewerIdentity(ctx, "Not authenticated.");
     await assertFeatureAccess(ctx, identity, "checkForUpdates");
 
     const repo: RepoForCheck | null = await ctx.runMutation(internal.githubCheck.reserveRemoteUpdateCheck, {
