@@ -8,7 +8,7 @@ import {
   verifyDaytonaWebhookRequest,
 } from "./lib/daytonaWebhookVerification";
 
-const FAKE_SIGNING_SECRET = ["whsec", "ZmFrZS1zZWNyZXQtZm9yLXRlc3RzLW9ubHk="].join("_");
+const FAKE_SIGNING_SECRET = `whsec_${btoa("fake-daytona-secret-for-tests")}`;
 
 function makeSignedRequest(rawBody: string, overrides?: Record<string, string>) {
   const webhook = new Webhook(FAKE_SIGNING_SECRET);
