@@ -12,6 +12,15 @@ export const LANDING_PATH = "/";
 export const AUTH_CALLBACK_ROUTE_SEGMENT = "callback";
 export const AUTH_CALLBACK_PATH = `/${AUTH_CALLBACK_ROUTE_SEGMENT}` as const;
 
+/**
+ * WorkOS "Initiate login URI". AuthKit sends users here when sign-in did not
+ * start in Systify (a bookmarked hosted page, a password-reset email), because
+ * only the app can create the PKCE verifier the callback needs. The production
+ * URL is registered in the WorkOS dashboard, so renaming this path breaks
+ * those links until the dashboard is updated too.
+ */
+export const LOGIN_ROUTE_SEGMENT = "login";
+
 export const PUBLIC_ROUTE_SEGMENTS = {
   sharedThread: "share/t/:token",
 } as const;

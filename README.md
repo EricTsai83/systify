@@ -187,6 +187,8 @@ When wiring external services, these are the main endpoints:
 
 - App URL: usually `http://localhost:5173`
 - WorkOS redirect URI: `http://localhost:5173/callback`
+- WorkOS default sign-out URI: `http://localhost:5173`
+- WorkOS initiate login URI: `http://localhost:5173/login`
 - GitHub App callback: `https://<your-convex-site>/api/github/callback`
 - GitHub App webhook: `https://<your-convex-site>/api/github/webhook`
 - Daytona webhook: `https://<your-convex-site>/api/daytona/webhook`
