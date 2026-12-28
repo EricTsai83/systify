@@ -231,6 +231,36 @@ This separation matters because the GitHub App private key, OAuth client secret,
 
 ## Known Limitations
 
+- Production sign-ins do not survive a page reload. See [Production sessions are lost on reload](#production-sessions-are-lost-on-reload).
 - Auth errors are currently handled mostly through a UI banner plus a refresh prompt, so recovery behavior is still basic.
 - The relationship between users and GitHub installations is currently a single-layer owner-scoped model and has not yet expanded to a team or organization level.
 - GitHub authorization depends heavily on correct installation-state synchronization, so webhook issues can temporarily leave local data behind the real GitHub state.
+
+### Production sessions are lost on reload
+
+**Status:** open, fix deferred. Confirmed on `https://systify.vercel.app` on 2026-12-28. The cause predates the `/login` route.
+
+**Symptom:** a signed-in user who reloads a protected page such as `/chat`, or opens one in a new tab, lands on `/` signed out. Signing in again needs no credentials while the hosted AuthKit session is active. For example, `/login` returns to `/chat` in about 3 seconds.
+
+**Cause:** the access token lives only in memory, so after a reload `@workos-inc/authkit-js` has to refresh the session. It tries only if it finds one of these:
+
+- a `workos-has-session` cookie readable on the app's origin
+- a refresh token in `localStorage`, which it uses only in `devMode`
+
+`AuthKitProvider` in `src/App.tsx` sets neither `apiHostname` nor `devMode`. WorkOS therefore uses `api.workos.com`, which cannot set a cookie that `systify.vercel.app` can read. Local development does not show the problem because the SDK enables `devMode` on `localhost` and `127.0.0.1`.
+
+**Options:**
+
+| Option | Benefit | Cost |
+| --- | --- | --- |
+| Custom WorkOS Authentication API domain, passed as `apiHostname` | The refresh token stays in an HTTP-only cookie. Best for a real product. | Needs a domain we own, with the app and auth hosts under the same parent domain. `systify.vercel.app` cannot be used because we do not control DNS for `vercel.app`. WorkOS listed custom domains at $99 per month in December 2026. |
+| `devMode={true}` on `AuthKitProvider` | Free, small change. WorkOS documents it for apps without a custom domain. | The refresh token is in `localStorage`, so an XSS bug could expose it. |
+
+Use `devMode` if this needs fixing while production is a demo that deletes accounts after 24 hours. Move to a custom domain before accounts become long-lived, the app takes payment, or users connect sensitive private repositories.
+
+**When fixing this:**
+
+- Update `hasWorkOSSessionHint()` in `src/lib/auth-session-hint.ts`. It reads the same cookie, so it never matches in production today and would not match under `devMode` either.
+- Verify on the production origin: reload `/chat`, open `/chat` in a new tab, then sign out and confirm that `/login` asks for credentials. Localhost cannot reproduce the bug.
+
+References: [AuthKit React](https://workos.com/docs/authkit/react), [Authentication API custom domain](https://workos.com/docs/custom-domains/auth-api), [WorkOS pricing](https://workos.com/pricing).

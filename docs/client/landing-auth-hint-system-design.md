@@ -6,6 +6,8 @@ This document explains why `/` — the landing route — briefly flashes the mar
 
 The scope is the render decision at `LANDING_PATH` (`/`). It is not a redesign of protected route guards or post-login redirect targets.
 
+> **Current production behavior:** the hint does not work on `https://systify.vercel.app`. This design assumes WorkOS sets `workos-has-session` on the app origin, but production uses `api.workos.com`, so the app cannot read that cookie. See [Production sessions are lost on reload](../core/auth-and-access.md#production-sessions-are-lost-on-reload).
+
 ## Problem Statement
 
 `LandingRoute` serves two audiences from one URL:
