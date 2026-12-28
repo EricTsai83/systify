@@ -3,12 +3,18 @@ import {
   AppLayout,
   AuthCallbackRoute,
   LandingRoute,
+  LoginRoute,
   NotFoundRoute,
   ProtectedLayout,
   RouteErrorBoundary,
   RouterHydrateFallback,
 } from "@/router-layouts";
-import { AUTH_CALLBACK_ROUTE_SEGMENT, PROTECTED_ROUTE_SEGMENTS, PUBLIC_ROUTE_SEGMENTS } from "@/route-paths";
+import {
+  AUTH_CALLBACK_ROUTE_SEGMENT,
+  LOGIN_ROUTE_SEGMENT,
+  PROTECTED_ROUTE_SEGMENTS,
+  PUBLIC_ROUTE_SEGMENTS,
+} from "@/route-paths";
 import { prefetchDiscussRoute, prefetchLibraryRoute } from "@/route-prefetch";
 import type { ThreadId } from "@/lib/types";
 
@@ -95,6 +101,7 @@ export const appRoutes: RouteObject[] = [
     ErrorBoundary: RouteErrorBoundary,
     children: [
       { index: true, Component: LandingRoute },
+      { path: LOGIN_ROUTE_SEGMENT, Component: LoginRoute },
       { path: AUTH_CALLBACK_ROUTE_SEGMENT, Component: AuthCallbackRoute },
       { path: PUBLIC_ROUTE_SEGMENTS.sharedThread, lazy: loadSharedThreadRoute },
       { Component: ProtectedLayout, children: protectedRoutes },

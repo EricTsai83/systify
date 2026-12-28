@@ -11,7 +11,7 @@ import { AUTH_RETURN_TO_KEY } from "./router-layouts";
 
 const getAccessTokenMock = vi.fn<() => Promise<string | null>>();
 const workosAuthMock = vi.hoisted(() => ({
-  signIn: vi.fn(),
+  signIn: vi.fn(async () => undefined),
   signOut: vi.fn(),
 }));
 const repolessShellMock = vi.hoisted(() => ({
@@ -371,6 +371,70 @@ describe("App auth token failures", () => {
     expect(screen.queryByText("Restoring workspace")).not.toBeInTheDocument();
   });
 
+  test("starts WorkOS sign-in once for signed-out users on /login", async () => {
+    function useAuth() {
+      return {
+        isLoading: false,
+        user: null,
+        getAccessToken: getAccessTokenMock,
+      };
+    }
+
+    renderWithAuth(useAuth, ["/login"], { strict: true });
+
+    expect(await screen.findByText("Redirecting to sign-in…")).toBeInTheDocument();
+    expect(workosAuthMock.signIn).toHaveBeenCalledTimes(1);
+  });
+
+  test("waits for the session check before starting sign-in on /login", async () => {
+    function useAuth() {
+      return {
+        isLoading: true,
+        user: null,
+        getAccessToken: getAccessTokenMock,
+      };
+    }
+
+    renderWithAuth(useAuth, ["/login"]);
+
+    expect(await screen.findByText("Redirecting to sign-in…")).toBeInTheDocument();
+    expect(workosAuthMock.signIn).not.toHaveBeenCalled();
+  });
+
+  test("redirects signed-in users from /login to /chat without starting sign-in", async () => {
+    function useAuth() {
+      return {
+        isLoading: false,
+        user: { id: "user_1" },
+        getAccessToken: getAccessTokenMock,
+      };
+    }
+
+    const router = renderWithAuth(useAuth, ["/login"]);
+
+    expect(await screen.findByText("chat page")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/chat");
+    expect(workosAuthMock.signIn).not.toHaveBeenCalled();
+  });
+
+  test("offers a retry when sign-in cannot start on /login", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    workosAuthMock.signIn.mockRejectedValueOnce(new Error("crypto unavailable"));
+
+    function useAuth() {
+      return {
+        isLoading: false,
+        user: null,
+        getAccessToken: getAccessTokenMock,
+      };
+    }
+
+    renderWithAuth(useAuth, ["/login"]);
+
+    expect(await screen.findByText("We could not start sign-in")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
   test("redirects signed-in users from /callback to /chat", async () => {
     function useAuth() {
       return {
@@ -512,6 +576,7 @@ function renderWithAuth(
     getAccessToken: () => Promise<string | null>;
   },
   initialEntries: string[],
+  { strict = false }: { strict?: boolean } = {},
 ) {
   const router = createAppMemoryRouter(initialEntries);
 
@@ -523,6 +588,7 @@ function renderWithAuth(
       workosClientId="client_test"
       redirectUri="http://localhost/callback"
     />,
+    { reactStrictMode: strict },
   );
 
   return router;

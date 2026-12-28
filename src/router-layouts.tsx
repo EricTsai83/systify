@@ -258,6 +258,66 @@ const DemoModeBanner = forwardRef<HTMLDivElement, { expiresAt?: number }>(functi
   );
 });
 
+/**
+ * Starts AuthKit sign-in as soon as the session check settles. See
+ * `LOGIN_ROUTE_SEGMENT` for who sends users here.
+ */
+export function LoginRoute() {
+  const { isAuthenticated, isLoading } = useConvexAuth();
+  const { signIn } = useAuth();
+  const [signInFailed, setSignInFailed] = useState(false);
+  // Each `signIn()` call replaces the stored PKCE verifier, so an effect re-run
+  // (Strict Mode, a new `signIn` identity) must not start a second attempt.
+  const hasStartedRef = useRef(false);
+
+  useEffect(() => {
+    if (isLoading || isAuthenticated || hasStartedRef.current) {
+      return;
+    }
+    hasStartedRef.current = true;
+    signIn().catch((error: unknown) => {
+      console.error("Failed to start WorkOS sign-in:", error);
+      setSignInFailed(true);
+    });
+  }, [isAuthenticated, isLoading, signIn]);
+
+  if (!isLoading && isAuthenticated) {
+    return <Navigate to={DEFAULT_AUTHENTICATED_PATH} replace />;
+  }
+
+  if (signInFailed) {
+    return (
+      <ScreenState
+        title="We could not start sign-in"
+        description="Please retry. If this keeps happening, return home and sign in from there."
+        actions={
+          <>
+            <Button asChild variant="secondary">
+              <Link to={LANDING_PATH} replace>
+                Back to home
+              </Link>
+            </Button>
+            <Button onClick={() => window.location.reload()}>Retry</Button>
+          </>
+        }
+      />
+    );
+  }
+
+  return (
+    <ScreenState
+      title="Redirecting to sign-in…"
+      description="If nothing happens after a few seconds, reload this page."
+      actions={
+        <Button variant="secondary" onClick={() => window.location.reload()}>
+          Reload page
+        </Button>
+      }
+      isLoading
+    />
+  );
+}
+
 export function AuthCallbackRoute() {
   const { isAuthenticated, isLoading } = useConvexAuth();
   const [searchParams] = useSearchParams();

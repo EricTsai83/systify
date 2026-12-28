@@ -51,6 +51,15 @@ The frontend auth boundary can therefore be summarized as:
 - `ConvexProviderWithAuthKit`: attaches that token to all Convex requests
 - `ProtectedLayout`: protects every authenticated route via `useConvexAuth()`. From `src/router.tsx`, that includes `/chat`, `/chat/:threadId`, `/r/:repositoryId`, `/r/:repositoryId/discuss`, `/r/:repositoryId/discuss/:threadId`, `/r/:repositoryId/library`, `/r/:repositoryId/library/a/:artifactId`, `/archive`, and `/resources` — not just `/chat`.
 - `LandingRoute`: redirects authenticated users from `/` to `/chat`
+- `LoginRoute`: starts WorkOS sign-in from `/login`, or redirects authenticated users to `/chat`
+
+### WorkOS dashboard URLs
+
+Each deployed WorkOS application needs these values on its **Redirects** tab:
+
+- **Redirect URI**: `<origin>/callback`
+- **Sign-out URI** (default): `<origin>`. `signOut()` passes no return URL, so WorkOS uses this default.
+- **Initiate login URI**: `<origin>/login`. AuthKit sends users here when sign-in did not start in Systify, such as from a bookmarked sign-in page or a password-reset email. The callback needs a PKCE verifier that only the app can create, so these users must restart sign-in from Systify.
 
 ## Backend Authentication
 
