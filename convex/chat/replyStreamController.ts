@@ -11,7 +11,7 @@
  * message mutation selection.
  */
 
-import { stepCountIs, type TextStreamPart, type ToolSet } from "ai";
+import { stepCountIs, type StepResult, type TextStreamPart, type ToolSet } from "ai";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
@@ -352,7 +352,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           tools: args.sandboxTools,
           stopWhen: stepCountIs(SANDBOX_STEP_BUDGET),
           reasoningEffort: args.modelChoice.reasoningEffort,
-          prepareStep: async ({ stepNumber }) => {
+          prepareStep: async ({ stepNumber, steps }) => {
             // The SDK awaits this right before every model request, so a Stop since
             // the last poll aborts the request unsent. This costs one small query
             // per request. A Stop that commits after the query has read the job
@@ -363,8 +363,11 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
               return undefined;
             }
             await tryCheckCancellation();
-            // Read after the wait, because a write can fail during it.
-            if (hasFailed) {
+            // Read `hasFailed` after the wait, because a write can fail during it.
+            // The last step is checked here too: its `finish-step` part may still
+            // be waiting to be read.
+            const lastStep = steps.at(-1);
+            if (hasFailed || (lastStep && describeStepFailure(lastStep))) {
               // The reply fails anyway, so do not pay for more steps.
               stream?.abort();
               return undefined;
@@ -630,14 +633,9 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           throw new Error(message);
         }
         case "finish-step": {
-          // A provider can fail, or close the connection early, without an error
-          // part. The SDK then ends the step like a normal one.
-          const isReported = part.usage.inputTokens !== undefined || part.usage.outputTokens !== undefined;
-          if (part.finishReason === "error") {
-            throw new Error("The model provider could not finish this reply. Try sending your message again.");
-          }
-          if (part.finishReason === "other" && !isReported) {
-            throw new Error("The model stopped before it finished this reply. Try sending your message again.");
+          const stepFailure = describeStepFailure(part);
+          if (stepFailure) {
+            throw new Error(stepFailure);
           }
           break;
         }
@@ -700,6 +698,25 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     getTelemetry: (): ReplyStreamTelemetry => ({ ...telemetry }),
     consume,
   };
+}
+
+/**
+ * The error to show for a step the provider could not finish, if any. A provider
+ * can fail, or close the connection early, without an error part. The SDK then
+ * ends the step like a normal one.
+ */
+function describeStepFailure({
+  finishReason,
+  usage,
+}: Pick<StepResult<ToolSet>, "finishReason" | "usage">): string | undefined {
+  if (finishReason === "error") {
+    return "The model provider could not finish this reply. Try sending your message again.";
+  }
+  const isReported = usage.inputTokens !== undefined || usage.outputTokens !== undefined;
+  if (finishReason === "other" && !isReported) {
+    return "The model stopped before it finished this reply. Try sending your message again.";
+  }
+  return undefined;
 }
 
 /**

@@ -101,14 +101,18 @@ export interface LlmCallContext {
  * Per-step hook passed through to `streamText` / `generateText`. The chat
  * path uses this to inject a "you have X of N tool steps left" reminder
  * into the system prompt of every step after the first, and to check for a
- * cancellation right before the first request.
+ * cancellation or a failed step right before the next request.
  *
  * Defined as a narrow callback type (rather than re-exporting the AI
  * SDK's `PrepareStepCallback`) so non-gateway call sites don't have to
  * import the SDK to pass this through.
  */
 type PrepareStepResult = { system?: string } | undefined;
-export type PrepareStepCallback = (args: { stepNumber: number }) => PrepareStepResult | Promise<PrepareStepResult>;
+export type PrepareStepCallback = (args: {
+  stepNumber: number;
+  /** The steps that have ended, oldest first. */
+  steps: Pick<StepResult<ToolSet>, "finishReason" | "usage">[];
+}) => PrepareStepResult | Promise<PrepareStepResult>;
 
 /**
  * Arguments forwarded to the SDK call. `reasoningEffort` is a

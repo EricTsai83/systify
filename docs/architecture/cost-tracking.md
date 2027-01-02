@@ -286,15 +286,16 @@ step in the rollout plan.
 final usage frame before tear-down. When they carry no usage, `readPartialUsage`
 (`convex/chat/replyStreamController.ts`) charges the requests that finished, as
 the provider reported them to the gateway's meter (`partialUsage`). If a user
-stopped the reply, or its conversation or repository was deleted, it also
-estimates the request that was cut off: UTF-8 bytes / 4 of the system prompt, user
+stopped the reply, its conversation or repository was deleted, or the stale sweep
+failed it while its action was still alive, it also estimates the request that was cut off: UTF-8 bytes / 4 of the system prompt, user
 prompt and received text, all priced as uncached. Hidden reasoning, tool calls and
 tool results of that request are not counted, so the recorded cost can be too low.
 A reply stopped before the provider starts responding records nothing, and the
 request that made a reply fail on its own is not estimated. After a failed write the
 current request still ends, for its usage, but no further one is sent. A provider can
 also fail or close the connection early without an error part: a step that ends with
-`error`, or with `other` and no usage, fails the reply too. The
+`error`, or with `other` and no usage, fails the reply too, and no further request is
+sent. The
 chat action reads usage on every terminal exit path (success, cancel, fail,
 aborted-orphan) and the
 fail/cancel mutations persist whatever was returned, including partial cost

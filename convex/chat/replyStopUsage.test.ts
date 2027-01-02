@@ -642,6 +642,60 @@ test("no further request is sent when the write fails during the check before it
   expect(requests).toBe(1);
 });
 
+test.each([
+  { ending: "error", reported: true },
+  { ending: "error", reported: false },
+  { ending: "other", reported: false },
+] as const)(
+  "no further request is sent after a tool step the provider could not finish ($ending, usage reported: $reported)",
+  async ({ ending, reported }) => {
+    let requests = 0;
+    mocks.model = new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => {
+        abortSignal?.throwIfAborted();
+        requests += 1;
+        const chunks = toolStepParts.map((part): StreamPart => {
+          if (part.type !== "finish") {
+            return part;
+          }
+          const unreported = {
+            inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+          };
+          return {
+            ...part,
+            finishReason: { unified: ending, raw: undefined },
+            usage: reported ? part.usage : unreported,
+          };
+        });
+        return { stream: simulateReadableStream({ chunks }) };
+      },
+    });
+    const { consume, slotReleases } = await startController(
+      createRateLimitedTestConvex(),
+      async () => "file contents",
+      async (name) => {
+        // The SDK is ready for the next request before the controller reads this step's end.
+        if (name === "chat/streaming:appendAssistantToolCallEvent") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      },
+    );
+
+    const outcome = await consume();
+
+    expect(requests).toBe(1);
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      finalDelta: "Reading the file. ",
+      errorMessage: expect.stringContaining("Try sending your message again."),
+      usage: reported ? { inputTokens: 400, outputTokens: 90, cachedInputTokens: 600 } : {},
+    });
+    expect(outcome.usage.costUsd === undefined).toBe(!reported);
+    expect(slotReleases()).toBe(1);
+  },
+);
+
 describe("through the real provider SDK", () => {
   /** Uses the real provider with a response that sends `events` and then closes normally. */
   async function useProvider(provider: "openai" | "anthropic", events: { type: string }[]) {
