@@ -44,4 +44,35 @@ describe("meterModel", () => {
     await stream.pipeTo(new WritableStream());
     expect(meter.usage()).toEqual(expected);
   });
+
+  test("parts sent after a request reported its usage do not reopen it", async () => {
+    const meter = meterModel(
+      new MockLanguageModelV3({
+        doStream: async () => ({
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: {
+                  inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
+                  outputTokens: { total: 5, text: 5, reasoning: undefined },
+                },
+              },
+              // Anthropic can send an error after the message ended.
+              { type: "error", error: new Error("Overloaded") },
+            ],
+          }),
+        }),
+      }),
+    );
+    for (const requests of [1, 2]) {
+      const { stream } = await meter.model.doStream({ prompt: [] });
+      await stream.pipeTo(new WritableStream());
+      expect(meter.usage()).toMatchObject({
+        finished: { inputTokens: 10 * requests, outputTokens: 5 * requests },
+        openRequestText: undefined,
+      });
+    }
+  });
 });

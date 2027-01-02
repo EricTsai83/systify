@@ -214,16 +214,16 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
 
   /**
    * Usage of a reply whose stream ended without totals. Steps that finished are
-   * charged as the provider reported them. A step it never reported on, usually
-   * because we ended the reply, is estimated from its prompt and received text,
-   * with the whole prompt priced as uncached. Hidden reasoning, tool calls and tool
-   * results of that step are not counted, so this can be lower than the real cost.
-   * A reply that failed on its own is not estimated.
+   * charged as the provider reported them. When we ended the reply, the step that
+   * was cut off is estimated from its prompt and received text, with the whole
+   * prompt priced as uncached. Hidden reasoning, tool calls and tool results of
+   * that step are not counted, so this can be lower than the real cost. A reply
+   * that failed on its own is not estimated.
    */
   const readPartialUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
     const { finished, openRequestText } = stream?.partialUsage() ?? {};
     const wasEnded = wasCancelled || generationAborted;
-    const estimatedText = wasEnded || !hasFailed ? openRequestText : undefined;
+    const estimatedText = wasEnded ? openRequestText : undefined;
     if (!finished && estimatedText === undefined) {
       return {};
     }
@@ -362,12 +362,13 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
               await checkCancellation();
               return undefined;
             }
+            await tryCheckCancellation();
+            // Read after the wait, because a write can fail during it.
             if (hasFailed) {
               // The reply fails anyway, so do not pay for more steps.
               stream?.abort();
               return undefined;
             }
-            await tryCheckCancellation();
             const remaining = SANDBOX_STEP_BUDGET - stepNumber;
             return {
               system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,
@@ -627,6 +628,18 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         case "error": {
           const message = part.error instanceof Error ? part.error.message : `Stream error: ${String(part.error)}`;
           throw new Error(message);
+        }
+        case "finish-step": {
+          // A provider can fail, or close the connection early, without an error
+          // part. The SDK then ends the step like a normal one.
+          const isReported = part.usage.inputTokens !== undefined || part.usage.outputTokens !== undefined;
+          if (part.finishReason === "error") {
+            throw new Error("The model provider could not finish this reply. Try sending your message again.");
+          }
+          if (part.finishReason === "other" && !isReported) {
+            throw new Error("The model stopped before it finished this reply. Try sending your message again.");
+          }
+          break;
         }
         default:
           break;

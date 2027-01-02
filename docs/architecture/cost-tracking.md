@@ -292,7 +292,9 @@ prompt and received text, all priced as uncached. Hidden reasoning, tool calls a
 tool results of that request are not counted, so the recorded cost can be too low.
 A reply stopped before the provider starts responding records nothing, and the
 request that made a reply fail on its own is not estimated. After a failed write the
-current request still ends, for its usage, but no further one is sent. The
+current request still ends, for its usage, but no further one is sent. A provider can
+also fail or close the connection early without an error part: a step that ends with
+`error`, or with `other` and no usage, fails the reply too. The
 chat action reads usage on every terminal exit path (success, cancel, fail,
 aborted-orphan) and the
 fail/cancel mutations persist whatever was returned, including partial cost

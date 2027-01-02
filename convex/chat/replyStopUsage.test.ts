@@ -358,7 +358,7 @@ const toolStepParts: StreamPart[] = [
 async function startController(
   t: SystifyTestConvex,
   execute: () => Promise<string>,
-  beforeMutation: (name: string) => Promise<void> = async () => {},
+  beforeCall: (name: string) => Promise<void> = async () => {},
 ) {
   const ids = await seedReply(t);
   await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
@@ -367,12 +367,15 @@ async function startController(
   });
   let slotReleases = 0;
   const ctx = {
-    runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => t.query(ref, args),
+    runQuery: async (ref: FunctionReference<"query">, args: Record<string, unknown>) => {
+      await beforeCall(getFunctionName(ref));
+      return await t.query(ref, args);
+    },
     runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
       if (getFunctionName(ref) === "lib/rateLimit:releaseLlmConcurrency") {
         slotReleases += 1;
       }
-      await beforeMutation(getFunctionName(ref));
+      await beforeCall(getFunctionName(ref));
       return await t.mutation(ref, args);
     },
   } as unknown as ActionCtx;
@@ -606,54 +609,161 @@ test("no further request is sent once a write has failed, and the finished step 
   expect(slotReleases()).toBe(1);
 });
 
-test("a completed reply whose usage the provider never reported is estimated", async () => {
+test("no further request is sent when the write fails during the check before it", async () => {
   const t = createRateLimitedTestConvex();
+  let requests = 0;
   mocks.model = new MockLanguageModelV3({
-    doStream: async () => ({
-      stream: simulateReadableStream<StreamPart>({
-        chunks: [
-          ...textParts(TEXT),
-          { type: "text-end", id: "1" },
-          {
-            type: "finish",
-            finishReason: { unified: "other", raw: undefined },
-            usage: {
-              inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-              outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-            },
-          },
-        ],
-      }),
-    }),
+    doStream: async ({ abortSignal }) => {
+      abortSignal?.throwIfAborted();
+      requests += 1;
+      return { stream: simulateReadableStream({ chunks: toolStepParts }) };
+    },
   });
-  const { consume } = await startController(t, async () => "");
-  expect(await consume()).toMatchObject({
-    kind: "completed",
-    usage: { inputTokens: utf8Tokens("System promptUser prompt"), outputTokens: utf8Tokens(TEXT) },
+  let notifyChecking = () => {};
+  const checking = new Promise<void>((resolve) => {
+    notifyChecking = resolve;
+  });
+  let checks = 0;
+  const { consume } = await startController(
+    t,
+    async () => "file contents",
+    async (name) => {
+      if (name === "chat/streaming:markAssistantFirstContentAt") {
+        await checking;
+        throw new Error("Lost connection");
+      }
+      if (name === "chat/streaming:getJobCancellationStatus" && (checks += 1) === 2) {
+        notifyChecking();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    },
+  );
+  expect(await consume()).toMatchObject({ kind: "failed", errorMessage: "Lost connection" });
+  expect(requests).toBe(1);
+});
+
+describe("through the real provider SDK", () => {
+  /** Uses the real provider with a response that sends `events` and then closes normally. */
+  async function useProvider(provider: "openai" | "anthropic", events: { type: string }[]) {
+    const body = events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    const options = {
+      apiKey: "test",
+      fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    };
+    if (provider === "openai") {
+      const { createOpenAI } = await vi.importActual<typeof import("@ai-sdk/openai")>("@ai-sdk/openai");
+      mocks.model = createOpenAI(options)("gpt-5.5");
+    } else {
+      const { createAnthropic } = await vi.importActual<typeof import("@ai-sdk/anthropic")>("@ai-sdk/anthropic");
+      mocks.model = createAnthropic(options)("claude-sonnet-4-5");
+    }
+  }
+
+  const openaiText = [
+    { type: "response.created", response: { id: "r", created_at: 1, model: "gpt-5.5" } },
+    { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "m" } },
+    { type: "response.output_text.delta", item_id: "m", output_index: 0, content_index: 0, delta: "Partial" },
+  ];
+  const openaiFailed = (usage: unknown) => ({
+    type: "response.failed",
+    sequence_number: 4,
+    response: { error: { code: "server_error", message: "Failed" }, incomplete_details: null, usage },
+  });
+  const anthropicText = [
+    {
+      type: "message_start",
+      message: { id: "m", model: "claude", role: "assistant", usage: { input_tokens: 100, output_tokens: 1 } },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Partial" } },
+  ];
+  const anthropicEnd = [
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 7 } },
+    { type: "message_stop" },
+  ];
+
+  test.each([
+    { name: "OpenAI fails before answering", provider: "openai", events: [openaiFailed(null)], text: "" },
+    {
+      name: "OpenAI fails mid-answer",
+      provider: "openai",
+      events: [...openaiText, openaiFailed(null)],
+      text: "Partial",
+    },
+    {
+      name: "OpenAI fails and reports usage",
+      provider: "openai",
+      events: [...openaiText, openaiFailed({ input_tokens: 100, output_tokens: 7 })],
+      text: "Partial",
+      usage: { inputTokens: 100, outputTokens: 7 },
+    },
+    { name: "OpenAI cuts the answer short", provider: "openai", events: openaiText, text: "Partial" },
+    { name: "Anthropic cuts the answer short", provider: "anthropic", events: anthropicText, text: "Partial" },
+  ] as const)(
+    "a reply fails and is charged only reported usage when $name",
+    async ({ provider, events, text, ...rest }) => {
+      await useProvider(provider, [...events]);
+      const { consume, slotReleases } = await startController(createRateLimitedTestConvex(), async () => "");
+      const outcome = await consume();
+      expect(outcome).toMatchObject({ kind: "failed", finalDelta: text });
+      if ("usage" in rest && rest.usage) {
+        expect(outcome.usage).toMatchObject(rest.usage);
+      } else {
+        expect(outcome.usage.costUsd).toBeUndefined();
+      }
+      expect(slotReleases()).toBe(1);
+    },
+  );
+
+  test("a complete answer is completed with its reported usage", async () => {
+    await useProvider("anthropic", [...anthropicText, ...anthropicEnd]);
+    const { consume } = await startController(createRateLimitedTestConvex(), async () => "");
+    expect(await consume()).toMatchObject({
+      kind: "completed",
+      finalDelta: "Partial",
+      usage: { inputTokens: 100, outputTokens: 7 },
+    });
   });
 });
 
-test("a Stop that ends cleanly leaves no timer behind", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    const t = createRateLimitedTestConvex();
-    mocks.model = new MockLanguageModelV3({
-      doStream: async ({ abortSignal }) => ({ stream: hangingStream(textParts(TEXT), abortSignal, async () => {}) }),
-    });
-    const { ids, controller, consume } = await startController(t, async () => "");
-    const timersBefore = vi.getTimerCount();
-    controller.startCancellationPolling();
-    const outcome = consume();
-    await vi.advanceTimersByTimeAsync(100);
-    await stop(t, ids.threadId);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect((await outcome).kind).toBe("cancelled");
-    controller.stopCancellationPolling();
-    expect(vi.getTimerCount()).toBe(timersBefore);
-  } finally {
-    vi.useRealTimers();
-  }
-});
+test.each([{ answered: false }, { answered: true }])(
+  "a Stop that ends cleanly leaves no timer behind (model already finished: $answered)",
+  async ({ answered }) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const t = createRateLimitedTestConvex();
+      mocks.model = new MockLanguageModelV3({
+        doStream: async ({ abortSignal }) => ({
+          stream: answered
+            ? simulateReadableStream({ chunks: toolStepParts.filter((part) => part.type !== "tool-call") })
+            : hangingStream(textParts(TEXT), abortSignal, async () => {}),
+        }),
+      });
+      const { ids, controller, consume } = await startController(
+        t,
+        async () => "",
+        async (name) => {
+          // Keeps the reply open until the poll has seen the Stop.
+          if (answered && name === "chat/streaming:markAssistantFirstContentAt") {
+            await new Promise((resolve) => setTimeout(resolve, 1_500));
+          }
+        },
+      );
+      const timersBefore = vi.getTimerCount();
+      controller.startCancellationPolling();
+      const outcome = consume();
+      await vi.advanceTimersByTimeAsync(100);
+      await stop(t, ids.threadId);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect((await outcome).kind).toBe("cancelled");
+      controller.stopCancellationPolling();
+      expect(vi.getTimerCount()).toBe(timersBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 test("usage reported while a slow write outlasts the time limit after Stop is kept", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

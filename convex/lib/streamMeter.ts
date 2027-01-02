@@ -27,15 +27,16 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
   let openRequestText: string | undefined;
   let connectionBroke = false;
 
-  const record = (part: StreamPart): void => {
+  /** Returns whether the part reported what its request used. */
+  const record = (part: StreamPart): boolean => {
     if (part.type === "stream-start") {
-      return;
+      return false;
     }
     if (part.type === "finish") {
       const { inputTokens, outputTokens } = part.usage;
       // A failed response can finish without usage. That is not a report of zero.
       if (inputTokens.total === undefined && outputTokens.total === undefined) {
-        return;
+        return false;
       }
       finished = {
         inputTokens: (finished?.inputTokens ?? 0) + (inputTokens.noCache ?? inputTokens.total ?? 0),
@@ -44,12 +45,13 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
         cacheWriteTokens: (finished?.cacheWriteTokens ?? 0) + (inputTokens.cacheWrite ?? 0),
       };
       openRequestText = undefined;
-      return;
+      return true;
     }
     openRequestText ??= "";
     if (part.type === "text-delta" || part.type === "reasoning-delta") {
       openRequestText += part.delta;
     }
+    return false;
   };
 
   const meteredModel: MeteredModel = wrapLanguageModel({
@@ -59,7 +61,8 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
       wrapStream: async ({ doStream }) => {
         const result = await doStream();
         const reader = result.stream.getReader();
-        const source = {
+        let isReported = false;
+        const stream = new ReadableStream<StreamPart>({
           async pull(controller) {
             try {
               const { done, value } = await reader.read();
@@ -67,7 +70,9 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
                 controller.close();
                 return;
               }
-              record(value);
+              // A provider can still send an error after it reported the usage.
+              // That must not reopen the request, or it would be charged twice.
+              isReported ||= record(value);
               controller.enqueue(value);
             } catch (error) {
               connectionBroke = true;
@@ -75,9 +80,7 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
             }
           },
           cancel: (reason) => reader.cancel(reason),
-        } satisfies UnderlyingDefaultSource<StreamPart>;
-        // No read-ahead: an error discards parts that are still queued here.
-        const stream = new ReadableStream<StreamPart>(source, { highWaterMark: 0 });
+        });
         return { ...result, stream };
       },
     },
