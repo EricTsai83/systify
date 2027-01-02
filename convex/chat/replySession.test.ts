@@ -56,6 +56,7 @@ vi.mock("./replyStreamController", () => ({
     stopCancellationPolling: vi.fn(),
     getCancellationState: vi.fn(() => ({ wasCancelled: false, generationAborted: false })),
     getBufferedText: vi.fn(() => ""),
+    getFlushedLength: vi.fn(() => undefined),
     getTelemetry: vi.fn(() => ({ hadTools: false, toolInvocations: 0, toolErrors: 0 })),
     consume: mocks.consume,
   }),
