@@ -94,7 +94,8 @@ export function Markdown({
       controls={MARKDOWN_CONTROLS}
       plugins={plugins}
       // Line-number gutter would add weight neither surface carried
-      // before; Shiki still highlights syntax without it.
+      // before; Shiki still highlights syntax without it. Line breaks then
+      // depend on `src/styles/markdown.css`.
       lineNumbers={false}
       isAnimating={isAnimating}
       allowedTags={allowedTags}
