@@ -263,7 +263,8 @@ describe("Stop before the model starts returns the whole reservation", () => {
   test.each([
     { name: "and the poll notices", polled: true },
     { name: "and the request would go out before the next poll", polled: false },
-  ])("while the gateway is still acquiring a slot for the request, $name", async ({ polled }) => {
+    { name: "and the last check before the request fails", polled: false, checkFails: true },
+  ])("while the gateway is still acquiring a slot for the request, $name", async ({ polled, checkFails }) => {
     const turn = await queueTurn();
     await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
       assistantMessageId: turn.args.assistantMessageId,
@@ -276,6 +277,9 @@ describe("Stop before the model starts returns the whole reservation", () => {
     const ctx = {
       runQuery: async (ref: FunctionReference<"query">, args: Record<string, unknown>) => {
         const result = await turn.t.query(ref, args);
+        if (checkFails && getFunctionName(ref) === "chat/streaming:getJobCancellationStatus") {
+          throw new Error("Lost connection");
+        }
         if (getFunctionName(ref) === "chat/streaming:getJobCancellationStatus" && result.cancelled) {
           // After the controller has handled this result.
           setTimeout(notifyNoticed, 0);
@@ -404,6 +408,14 @@ async function expectDeletedReplyChargedOnce(turn: Turn) {
   expect(state.events[0].costUsd).toBeGreaterThan(0);
   expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
   await settleAgain(turn);
+  const { assistantMessageId, jobId } = turn.args;
+  await turn.t.mutation(internal.chat.streaming.settleOrphanedReplyUsage, {
+    assistantMessageId,
+    jobId,
+    payer: { ownerTokenIdentifier: OWNER, groundSandbox: false, repositoryId: null },
+    outputTokens: 9,
+    costUsd: 1,
+  });
   expect(await turn.read()).toMatchObject({
     events: state.events,
     reservation: "settled",

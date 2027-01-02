@@ -231,27 +231,19 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   };
 
   const checkCancellation = async (): Promise<void> => {
-    try {
-      const status = await ctx.runQuery(internal.chat.streaming.getJobCancellationStatus, {
-        jobId: controllerArgs.jobId,
-      });
-      if (pollingStopped) {
-        return;
-      }
-      if (status.cancelled) {
-        wasCancelled = true;
-        cancellationReason = "Cancelled by user.";
-        stream?.abort();
-      } else if (status.jobMissing) {
-        generationAborted = true;
-        stream?.abort();
-      }
-    } catch (error) {
-      logWarn("chat", "cancellation_poll_failed", {
-        assistantMessageId: controllerArgs.assistantMessageId,
-        jobId: controllerArgs.jobId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+    const status = await ctx.runQuery(internal.chat.streaming.getJobCancellationStatus, {
+      jobId: controllerArgs.jobId,
+    });
+    if (pollingStopped) {
+      return;
+    }
+    if (status.cancelled) {
+      wasCancelled = true;
+      cancellationReason = "Cancelled by user.";
+      stream?.abort();
+    } else if (status.jobMissing) {
+      generationAborted = true;
+      stream?.abort();
     }
   };
 
@@ -259,7 +251,15 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     if (pollingStopped) {
       return;
     }
-    await checkCancellation();
+    try {
+      await checkCancellation();
+    } catch (error) {
+      logWarn("chat", "cancellation_poll_failed", {
+        assistantMessageId: controllerArgs.assistantMessageId,
+        jobId: controllerArgs.jobId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     if (!wasCancelled && !generationAborted) {
       schedulePoll();
     }
@@ -304,9 +304,10 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
             if (stepNumber === 0) {
               // The SDK awaits this right before the first request, so a Stop
               // since the last poll aborts it unsent. This costs one small query
-              // per reply. A Stop that commits after the query has read the job
-              // still lets the request out; the poll then aborts it. Later steps
-              // rely on the poll alone: the reply has already spent by then.
+              // per reply; if that query fails, the reply fails without sending.
+              // A Stop that commits after the query has read the job still lets
+              // the request out; the poll then aborts it. Later steps rely on
+              // the poll alone: the reply has already spent by then.
               await checkCancellation();
               return undefined;
             }
