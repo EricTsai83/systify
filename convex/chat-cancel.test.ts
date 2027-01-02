@@ -397,6 +397,64 @@ describe("markAssistantReplyCancelled", () => {
     expect(after.job?.leaseExpiresAt).toBeUndefined();
   });
 
+  test.each(["finalize", "fail", "cancel"] as const)(
+    "keeps the streamed text when %s lands after Stop but before the action notices it",
+    async (lateSettlement) => {
+      // The action only polls for cancellation once a second, so the model can
+      // finish (or throw) in the gap after `cancelInFlightReply` flipped the
+      // rows. The late settlement must not drop the text with the stream.
+      const ownerTokenIdentifier = `user|cancel-late-${lateSettlement}`;
+      const t = convexTest(schema, modules);
+      const { threadId, jobId, assistantMessageId, streamId } = await createCancelFixture(
+        t,
+        ownerTokenIdentifier,
+        `cancel-late-${lateSettlement}`,
+      );
+
+      await t.mutation(internal.chat.streaming.appendAssistantStreamChunk, {
+        assistantMessageId,
+        jobId,
+        delta: "first chunk ",
+      });
+      await t
+        .withIdentity({ tokenIdentifier: ownerTokenIdentifier })
+        .mutation(api.chat.cancel.cancelInFlightReply, { threadId });
+
+      const settle = async () => {
+        const args = { assistantMessageId, jobId, finalDelta: "tail", outputTokens: 7, costUsd: 0.01 };
+        if (lateSettlement === "finalize") {
+          await t.mutation(internal.chat.streaming.finalizeAssistantReply, { ...args, threadId });
+        } else if (lateSettlement === "fail") {
+          await t.mutation(internal.chat.streaming.failAssistantReply, { ...args, errorMessage: "Provider error" });
+        } else {
+          await t.mutation(internal.chat.streaming.markAssistantReplyCancelled, args);
+        }
+      };
+      const read = async () =>
+        await t.run(async (ctx) => ({
+          message: await ctx.db.get(assistantMessageId),
+          job: await ctx.db.get(jobId),
+          stream: await ctx.db.get(streamId),
+        }));
+
+      await settle();
+      const after = await read();
+      expect(after.message).toMatchObject({
+        status: "cancelled",
+        content: "first chunk tail",
+        errorMessage: "Cancelled by user.",
+        estimatedOutputTokens: 7,
+        estimatedCostUsd: 0.01,
+      });
+      expect(after.job).toMatchObject({ status: "cancelled", errorMessage: "Cancelled by user." });
+      expect(after.stream).toBeNull();
+
+      // A repeated settlement must not append the tail twice.
+      await settle();
+      expect((await read()).message).toEqual(after.message);
+    },
+  );
+
   test("accepts a custom reason when the cancellation is system-initiated", async () => {
     // System-level callers may pass a specific reason (e.g. "Daytona
     // unreachable, falling back…"). The reason is the single field the UI

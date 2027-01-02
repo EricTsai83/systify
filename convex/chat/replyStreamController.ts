@@ -132,6 +132,8 @@ function buildToolMetricDetails(assistantMessageId: Id<"messages">, jobId: Id<"j
 
 export function createReplyStreamController(ctx: ActionCtx, controllerArgs: ReplyStreamControllerArgs) {
   let pendingDelta = "";
+  let flushedLength = 0;
+  let flushUnconfirmed = false;
   let pendingReasoningDelta = "";
   let stream: LlmStreamResult | undefined;
   let firstContentMarked = false;
@@ -151,11 +153,14 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
 
   const flushTextIfNeeded = async () => {
     if (pendingDelta.length >= STREAM_FLUSH_THRESHOLD) {
+      flushUnconfirmed = true;
       await ctx.runMutation(internal.chat.streaming.appendAssistantStreamChunk, {
         assistantMessageId: controllerArgs.assistantMessageId,
         jobId: controllerArgs.jobId,
         delta: pendingDelta,
       });
+      flushUnconfirmed = false;
+      flushedLength += pendingDelta.length;
       pendingDelta = "";
     }
   };
@@ -366,6 +371,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
       }
       switch (part.type) {
         case "text-delta": {
+          // Buffer before any await, so a failing write cannot lose this text.
+          pendingDelta += part.text;
           if (!firstContentMarked && part.text.length > 0) {
             firstContentMarked = true;
             await ctx.runMutation(internal.chat.streaming.markAssistantFirstContentAt, {
@@ -374,7 +381,6 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
               occurredAt: Date.now(),
             });
           }
-          pendingDelta += part.text;
           await flushTextIfNeeded();
           break;
         }
@@ -587,6 +593,11 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
       cancellationReason,
     }),
     getBufferedText: () => pendingDelta,
+    /**
+     * Confirmed flushed length, only while the last flush is unconfirmed and so
+     * may be in both the stream and the buffer; see `joinStreamedText`.
+     */
+    getFlushedLength: () => (flushUnconfirmed ? flushedLength : undefined),
     getTelemetry: (): ReplyStreamTelemetry => ({ ...telemetry }),
     consume,
   };

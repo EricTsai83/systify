@@ -323,6 +323,7 @@ type TerminalOutcome =
       jobId: Id<"jobs">;
       errorMessage: string;
       finalDelta?: string;
+      flushedLength?: number;
       usage?: TerminalUsage;
     }
   | {
@@ -337,6 +338,7 @@ type TerminalOutcome =
        */
       reason: string;
       finalDelta?: string;
+      flushedLength?: number;
       usage?: TerminalUsage;
     }
   | {
@@ -375,6 +377,46 @@ function usageForChatRollup(outcome: TerminalOutcome, message: Doc<"messages"> |
 }
 
 /**
+ * Append the action's unsaved tail to the persisted text, without repeating a
+ * chunk that is in both.
+ *
+ * A flush can commit and still report an error to the action, which then sends
+ * the same chunk again as `finalDelta`. Persisted text beyond `flushedLength`
+ * (what the action knows was saved) is exactly that overlap.
+ */
+function joinStreamedText(persisted: string, tail: { finalDelta?: string; flushedLength?: number }): string {
+  const overlap = Math.max(0, persisted.length - (tail.flushedLength ?? persisted.length));
+  return persisted + (tail.finalDelta ?? "").slice(overlap);
+}
+
+/**
+ * Settle a late finalize / fail as `cancelled` when the user already hit Stop.
+ *
+ * `cancelInFlightReply` flips the job synchronously, but the action only polls
+ * for that once a second. If the model finishes or throws inside that gap, the
+ * action still reports `completed` / `failed`. Treating that as a no-op would
+ * delete the stream, and with it the only copy of the text the user was reading.
+ */
+async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome): Promise<TerminalOutcome> {
+  if (outcome.kind !== "completed" && outcome.kind !== "failed") {
+    return outcome;
+  }
+  const job = await ctx.db.get(outcome.jobId);
+  if (job?.status !== "cancelled") {
+    return outcome;
+  }
+  return {
+    kind: "cancelled",
+    assistantMessageId: outcome.assistantMessageId,
+    jobId: outcome.jobId,
+    reason: job.errorMessage || "Cancelled by user.",
+    finalDelta: outcome.finalDelta,
+    flushedLength: outcome.kind === "failed" ? outcome.flushedLength : undefined,
+    usage: outcome.usage,
+  };
+}
+
+/**
  * Single seam for the four terminal-state transitions an assistant reply
  * can reach: completed, failed, cancelled, and stale-recovered.
  *
@@ -392,7 +434,9 @@ function usageForChatRollup(outcome: TerminalOutcome, message: Doc<"messages"> |
  *   1. **Idempotency vs already-terminal jobs.** A late `finalize` after
  *      the same job already failed must leave the failed state intact:
  *      the per-kind job transition returns null → the helper returns
- *      `false` before patching the message. The `cancelled` path further
+ *      `false` before patching the message. The exception is a job the
+ *      user cancelled moments earlier, which is settled as `cancelled`
+ *      (see {@link resolveTerminalOutcome}). The `cancelled` path further
  *      distinguishes "job is in a different terminal state" (return
  *      silently) from "job row is gone" (log warn and continue patching
  *      — the action is still the only writer that knows the final
@@ -418,8 +462,9 @@ function usageForChatRollup(outcome: TerminalOutcome, message: Doc<"messages"> |
  * callers ignore the result; the cancellation mutation uses it to gate
  * the success-side info log.
  */
-async function applyTerminalSettlement(ctx: MutationCtx, outcome: TerminalOutcome): Promise<boolean> {
+async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome: TerminalOutcome): Promise<boolean> {
   const now = Date.now();
+  const outcome = await resolveTerminalOutcome(ctx, reportedOutcome);
   const mutationLabel = MUTATION_LABEL_BY_KIND[outcome.kind];
 
   // Phase 1: resolve message + stream. Action-driven paths know the
@@ -555,7 +600,7 @@ async function applyTerminalSettlement(ctx: MutationCtx, outcome: TerminalOutcom
           return applied;
         }
         if (message) {
-          const streamedContent = `${streamSnapshot?.content ?? message.content}${outcome.finalDelta ?? ""}`;
+          const streamedContent = joinStreamedText(streamSnapshot?.content ?? message.content, outcome);
           // Lint the *streamed* content (not the error fallback). A
           // failed reply that produced partial prose before throwing
           // should still surface unverified-claim highlights so the
@@ -592,6 +637,13 @@ async function applyTerminalSettlement(ctx: MutationCtx, outcome: TerminalOutcom
         break;
       }
       case "cancelled": {
+        // `cancelInFlightReply` leaves the content empty and settling always
+        // fills it, so content here means this reply was already settled.
+        // Settling again would append `finalDelta` twice.
+        if (message?.status === "cancelled" && message.content) {
+          applied = false;
+          return applied;
+        }
         const cancelledJob = await cancelActiveJob(ctx, {
           jobId: outcome.jobId,
           expectedKind: "chat",
@@ -616,7 +668,7 @@ async function applyTerminalSettlement(ctx: MutationCtx, outcome: TerminalOutcom
           });
         }
         if (message) {
-          const streamedContent = `${streamSnapshot?.content ?? message.content}${outcome.finalDelta ?? ""}`;
+          const streamedContent = joinStreamedText(streamSnapshot?.content ?? message.content, outcome);
           // Same partial-lint rationale as the fail path: a cancelled
           // reply that produced prose before the user clicked Stop
           // benefits from the same unverified-claim highlights the
@@ -1258,6 +1310,8 @@ export const failAssistantReply = internalMutation({
     jobId: v.id("jobs"),
     errorMessage: v.string(),
     finalDelta: v.optional(v.string()),
+    /** Length of the text the action knows was persisted; see `joinStreamedText`. */
+    flushedLength: v.optional(v.number()),
     /**
      * Partial cost (USD) accrued before the failure. Optional because
      * pre-stream failures (where no cost has been incurred) leave it
@@ -1277,6 +1331,7 @@ export const failAssistantReply = internalMutation({
       jobId: args.jobId,
       errorMessage: args.errorMessage,
       finalDelta: args.finalDelta,
+      flushedLength: args.flushedLength,
       usage: {
         inputTokens: args.inputTokens,
         outputTokens: args.outputTokens,
@@ -1337,7 +1392,8 @@ export const getJobCancellationStatus = internalQuery({
  * Idempotent against `cancelInFlightReply`: that mutation already flips the
  * message + job statuses to `cancelled` synchronously when the user clicks
  * Stop, so by the time the action reaches this mutation the rows are
- * typically already in the terminal state. We re-`patch` regardless because:
+ * typically already in the terminal state. Until a settlement has stored the
+ * content, we re-`patch` anyway because:
  *
  *   - the action is the only writer that knows the final partial content
  *     (any text the model produced before the abort fired);
@@ -1360,6 +1416,8 @@ export const markAssistantReplyCancelled = internalMutation({
     assistantMessageId: v.id("messages"),
     jobId: v.id("jobs"),
     finalDelta: v.optional(v.string()),
+    /** Length of the text the action knows was persisted; see `joinStreamedText`. */
+    flushedLength: v.optional(v.number()),
     /**
      * Human-readable cancellation reason surfaced as `messages.errorMessage`.
      * Defaults to "Cancelled by user." but the action passes a more specific
@@ -1385,8 +1443,9 @@ export const markAssistantReplyCancelled = internalMutation({
       kind: "cancelled",
       assistantMessageId: args.assistantMessageId,
       jobId: args.jobId,
-      reason: args.reason ?? "Cancelled by user.",
+      reason: args.reason || "Cancelled by user.",
       finalDelta: args.finalDelta,
+      flushedLength: args.flushedLength,
       usage: {
         inputTokens: args.inputTokens,
         outputTokens: args.outputTokens,

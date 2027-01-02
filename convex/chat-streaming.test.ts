@@ -284,7 +284,7 @@ describe("chat streaming lifecycle", () => {
     }));
     expect(state.job?.status).toBe("cancelled");
     expect(state.message?.status).toBe("cancelled");
-    expect(state.message?.content).toBe("");
+    expect(state.message?.content).toBe("late completion");
     expect(state.stream).toBeNull();
   });
 
