@@ -11,7 +11,7 @@
  * message mutation selection.
  */
 
-import { stepCountIs, type TextStreamPart, type ToolSet } from "ai";
+import { stepCountIs, type StepResult, type TextStreamPart, type ToolSet } from "ai";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
@@ -148,12 +148,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   let pollHandle: ReturnType<typeof setTimeout> | undefined;
   let pollingStarted = false;
   let pollingStopped = false;
-
-  // Model usage seen on the stream, for `estimateAbortedUsage`.
-  const finishedStepsUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0 };
-  let modelStarted = false;
-  let stepInProgress = false;
-  let stepText = "";
+  let hasFailed = false;
 
   const telemetry: ReplyStreamTelemetry = {
     hadTools: false,
@@ -217,46 +212,26 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     return undefined;
   };
 
-  const trackModelUsage = (part: TextStreamPart<ToolSet>): void => {
-    switch (part.type) {
-      case "start-step":
-        modelStarted = true;
-        stepInProgress = true;
-        stepText = "";
-        break;
-      case "text-delta":
-      case "reasoning-delta":
-        stepText += part.text;
-        break;
-      case "finish-step": {
-        const { inputTokens, outputTokens, inputTokenDetails } = part.usage;
-        stepInProgress = false;
-        finishedStepsUsage.inputTokens += inputTokenDetails.noCacheTokens ?? inputTokens ?? 0;
-        finishedStepsUsage.outputTokens += outputTokens ?? 0;
-        finishedStepsUsage.cachedInputTokens += inputTokenDetails.cacheReadTokens ?? 0;
-        finishedStepsUsage.cacheWriteTokens += inputTokenDetails.cacheWriteTokens ?? 0;
-        break;
-      }
-    }
-  };
-
   /**
-   * Usage of a reply that was stopped or deleted midway. An abort drops the
-   * SDK's totals, so finished steps are summed from what the provider reported,
-   * and the step that was cut off is estimated from its prompt and received text, with the whole prompt priced as
-   * uncached. Hidden reasoning, tool calls and tool results of that step are not
-   * counted, so this can be lower than the real cost.
+   * Usage of a reply whose stream ended without totals. Steps that finished are
+   * charged as the provider reported them. When we ended the reply, the step that
+   * was cut off is estimated from its prompt and received text, with the whole
+   * prompt priced as uncached. Hidden reasoning, tool calls and tool results of
+   * that step are not counted, so this can be lower than the real cost. A reply
+   * that failed on its own is not estimated.
    */
-  const estimateAbortedUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
-    // Stopped before the provider started responding: nothing was spent.
-    if (!modelStarted) {
+  const readPartialUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
+    const { finished, openRequestText } = stream?.partialUsage() ?? {};
+    const wasEnded = wasCancelled || generationAborted;
+    const estimatedText = wasEnded ? openRequestText : undefined;
+    if (!finished && estimatedText === undefined) {
       return {};
     }
-    const usage: NormalizedUsage = { ...finishedStepsUsage };
-    if (stepInProgress) {
+    const usage: NormalizedUsage = { ...finished };
+    if (estimatedText !== undefined) {
       const promptBytes = countUtf8Bytes(args.systemPrompt) + countUtf8Bytes(args.userPromptText);
-      usage.inputTokens = finishedStepsUsage.inputTokens + Math.ceil(promptBytes / UTF8_BYTES_PER_TOKEN);
-      usage.outputTokens = finishedStepsUsage.outputTokens + Math.ceil(countUtf8Bytes(stepText) / UTF8_BYTES_PER_TOKEN);
+      usage.inputTokens = (usage.inputTokens ?? 0) + Math.ceil(promptBytes / UTF8_BYTES_PER_TOKEN);
+      usage.outputTokens = (usage.outputTokens ?? 0) + Math.ceil(countUtf8Bytes(estimatedText) / UTF8_BYTES_PER_TOKEN);
     }
     return {
       inputTokens: usage.inputTokens,
@@ -268,11 +243,10 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
 
   const readUsage = async (args: ConsumeReplyStreamArgs): Promise<GatewayUsage> => {
     const reported = await readGatewayUsage(args.modelChoice);
-    // After an abort the totals either reject or, once a step has finished,
-    // resolve with every field undefined.
+    // Without totals this either rejected or, once a step has finished, resolved
+    // with every field undefined.
     const isReported = reported.inputTokens !== undefined || reported.outputTokens !== undefined;
-    const wasAborted = wasCancelled || generationAborted;
-    return isReported || !wasAborted ? reported : estimateAbortedUsage(args);
+    return isReported ? reported : readPartialUsage(args);
   };
 
   const readGatewayUsage = async (
@@ -305,6 +279,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   const checkCancellation = async (): Promise<void> => {
     const status = await ctx.runQuery(internal.chat.streaming.getJobCancellationStatus, {
       jobId: controllerArgs.jobId,
+      assistantMessageId: controllerArgs.assistantMessageId,
     });
     if (pollingStopped) {
       return;
@@ -377,7 +352,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           tools: args.sandboxTools,
           stopWhen: stepCountIs(SANDBOX_STEP_BUDGET),
           reasoningEffort: args.modelChoice.reasoningEffort,
-          prepareStep: async ({ stepNumber }) => {
+          prepareStep: async ({ stepNumber, steps }) => {
             // The SDK awaits this right before every model request, so a Stop since
             // the last poll aborts the request unsent. This costs one small query
             // per request. A Stop that commits after the query has read the job
@@ -388,6 +363,15 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
               return undefined;
             }
             await tryCheckCancellation();
+            // Read `hasFailed` after the wait, because a write can fail during it.
+            // The last step is checked here too: its `finish-step` part may still
+            // be waiting to be read.
+            const lastStep = steps.at(-1);
+            if (hasFailed || (lastStep && describeStepFailure(lastStep))) {
+              // The reply fails anyway, so do not pay for more steps.
+              stream?.abort();
+              return undefined;
+            }
             const remaining = SANDBOX_STEP_BUDGET - stepNumber;
             return {
               system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,
@@ -417,6 +401,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         usage,
       };
     } catch (error) {
+      hasFailed = true;
       if (!generationAborted) {
         try {
           await flushReasoningIfNeeded({ force: true });
@@ -647,27 +632,33 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           const message = part.error instanceof Error ? part.error.message : `Stream error: ${String(part.error)}`;
           throw new Error(message);
         }
+        case "finish-step": {
+          const stepFailure = describeStepFailure(part);
+          if (stepFailure) {
+            throw new Error(stepFailure);
+          }
+          break;
+        }
         default:
           break;
       }
     };
 
     for await (const part of stream.fullStream) {
-      trackModelUsage(part);
-      // The SDK reads ahead while we write, so an aborted stream still delivers
-      // what it already received, and then ends. After a Stop that is saved like
-      // any other part: finished tools need their result and audit row. After a
-      // delete there is nowhere to save it, so only its usage is kept.
+      // The reply was deleted, so there is nowhere to save the rest.
       if (generationAborted) {
-        continue;
+        break;
       }
+      // The SDK reads ahead while we write, so a stopped stream still delivers
+      // what it already received, and then ends. That is saved like any other
+      // part: finished tools need their result and audit row.
       try {
         await savePart(part);
       } catch (error) {
         if (!wasCancelled && !generationAborted) {
           throw error;
         }
-        // The parts still to come carry usage the provider has billed.
+        // The parts still to come may hold finished work.
         logWarn("chat", "aborted_reply_part_not_saved", {
           assistantMessageId: controllerArgs.assistantMessageId,
           jobId: controllerArgs.jobId,
@@ -707,6 +698,25 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     getTelemetry: (): ReplyStreamTelemetry => ({ ...telemetry }),
     consume,
   };
+}
+
+/**
+ * The error to show for a step the provider could not finish, if any. A provider
+ * can fail, or close the connection early, without an error part. The SDK then
+ * ends the step like a normal one.
+ */
+function describeStepFailure({
+  finishReason,
+  usage,
+}: Pick<StepResult<ToolSet>, "finishReason" | "usage">): string | undefined {
+  if (finishReason === "error") {
+    return "The model provider could not finish this reply. Try sending your message again.";
+  }
+  const isReported = usage.inputTokens !== undefined || usage.outputTokens !== undefined;
+  if (finishReason === "other" && !isReported) {
+    return "The model stopped before it finished this reply. Try sending your message again.";
+  }
+  return undefined;
 }
 
 /**

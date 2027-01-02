@@ -13,7 +13,7 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { insertTestRepository } from "../../test/convex/fixtures";
-import { peekSandboxDailyCostForRepository, peekSandboxDailyCostForUser } from "../lib/rateLimit";
+import { CHAT_JOB_LEASE_MS, peekSandboxDailyCostForRepository, peekSandboxDailyCostForUser } from "../lib/rateLimit";
 import { createRateLimitedTestConvex, type SystifyTestConvex } from "../../test/convex/harness";
 import { withPausedConvexScheduler } from "../../test/convex/scheduler";
 import { runAssistantReplySession } from "./replySession";
@@ -364,13 +364,13 @@ const USAGE = {
 };
 
 /** A model that runs `midway` once it is already answering. */
-function answerAfter(midway: (abortSignal: AbortSignal | undefined) => Promise<unknown>) {
+function answerAfter(midway: (abortSignal: AbortSignal | undefined) => Promise<unknown>, text = "Done.") {
   mocks.doStream.mockImplementation(async ({ abortSignal }: { abortSignal?: AbortSignal }) => ({
     stream: new ReadableStream<StreamPart>({
       async start(controller) {
         controller.enqueue({ type: "stream-start", warnings: [] });
         controller.enqueue({ type: "text-start", id: "1" });
-        controller.enqueue({ type: "text-delta", id: "1", delta: "Done." });
+        controller.enqueue({ type: "text-delta", id: "1", delta: text });
         await midway(abortSignal);
         if (abortSignal?.aborted) {
           controller.error(abortSignal.reason);
@@ -395,12 +395,12 @@ async function expectDeletedReplyRefunded(turn: Turn) {
   });
 }
 
-async function expectDeletedReplyChargedOnce(turn: Turn) {
+async function expectDeletedReplyChargedOnce(turn: Turn, usage: object = { inputTokens: 1_000, outputTokens: 10 }) {
   const state = await turn.read();
   expect(state).toMatchObject({
     message: null,
     streams: [],
-    events: [{ ownerTokenIdentifier: OWNER, inputTokens: 1_000, outputTokens: 10 }],
+    events: [{ ownerTokenIdentifier: OWNER, ...usage }],
     reservation: "settled",
     reservedUsd: 0,
   });
@@ -479,6 +479,17 @@ describe("a reply whose conversation is deleted still settles its reservation", 
     },
   );
 
+  test("aborts the model when only the conversation is deleted", async () => {
+    const turn = await queueTurn();
+    answerAfter(async (abortSignal) => {
+      await turn.deleteThread();
+      await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+    });
+    await turn.runAction();
+    expect((await turn.read()).job?.status).toBe("failed");
+    await expectDeletedReplyChargedOnce(turn, { outputTokens: 2 });
+  });
+
   test("charged when the first attempt to settle the usage fails", async () => {
     const turn = await queueTurn();
     const { assistantMessageId, jobId } = turn.args;
@@ -542,20 +553,21 @@ describe("a reply whose job is deleted with its repository still settles its res
     await expectDeletedReplyRefunded(turn);
   });
 
-  test("after the model starts, when the action notices and aborts it", async () => {
+  test.each([
+    { name: "with its text still buffered", text: "Done." },
+    // Its stream row is gone too, so saving this text fails before the poll notices.
+    { name: "with text that can no longer be saved", text: "Done. ".repeat(100) },
+  ])("after the model starts, when the action notices and aborts it $name", async ({ text }) => {
     const turn = await queueTurn({ attachRepository: true });
     answerAfter(async (abortSignal) => {
       await turn.deleteRepository();
       await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
-    });
+    }, text);
     await turn.runAction();
-    // The aborted request reported no usage, so it is charged by estimate, like a Stop.
-    const state = await turn.read();
-    expect(state).toMatchObject({ message: null, job: null, reservation: "settled", reservedUsd: 0 });
-    expect(state.events).toHaveLength(1);
-    expect(state.events[0]).toMatchObject({ ownerTokenIdentifier: OWNER, outputTokens: 2 });
-    expect(state.events[0].costUsd).toBeGreaterThan(0);
-    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+    // The aborted request reported no usage, so it is estimated like a stopped one.
+    const outputTokens = Math.ceil(text.length / 4);
+    await expectDeletedReplyChargedOnce(turn, { inputTokens: expect.any(Number), outputTokens });
+    expect((await turn.read()).events[0].inputTokens).toBeGreaterThan(0);
   });
 
   test("after the model starts, when the reply finishes before the action notices", async () => {
@@ -620,5 +632,370 @@ describe("Stop with an older reply that lost its lease", () => {
     expect(await turn.stop()).toMatchObject({ cancelled: true, jobId: turn.args.jobId });
     expect(await turn.stop()).toEqual({ cancelled: false });
     expect(second.jobId).not.toBe(turn.args.jobId);
+  });
+});
+
+test("a repeated settlement counts once in the sandbox session", async () => {
+  const turn = await queueTurn({ groundSandbox: true });
+  await startReply(turn);
+  const sessionId = await turn.t.run(async (ctx) => {
+    const thread = (await ctx.db.get(turn.args.threadId))!;
+    const now = Date.now();
+    const id = await ctx.db.insert("sandboxSessions", {
+      ownerTokenIdentifier: OWNER,
+      repositoryId: thread.repositoryId!,
+      status: "active",
+      startedAt: now,
+      lastActivityAt: now,
+      idleAutoPauseMinutes: 10,
+      spentCents: 0,
+    });
+    await ctx.db.patch(thread._id, { sandboxSessionId: id });
+    return id;
+  });
+  const { assistantMessageId, jobId, threadId } = turn.args;
+  const usage = { inputTokens: 9, outputTokens: 7, costUsd: 0.02 };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await turn.t.mutation(internal.chat.streaming.finalizeAssistantReply, {
+      assistantMessageId,
+      jobId,
+      threadId,
+      finalDelta: "Done.",
+      ...usage,
+    });
+  }
+  expect(await turn.t.run(async (ctx) => await ctx.db.get(sessionId))).toMatchObject({ spentCents: 2 });
+});
+
+/** Lets the lease run out and runs the sweep's recovery, as if the action went quiet. */
+async function recoverAsStale(turn: Turn) {
+  const { jobId } = turn.args;
+  await turn.t.run(async (ctx) => await ctx.db.patch(jobId, { leaseExpiresAt: Date.now() - 1 }));
+  await turn.t.mutation(internal.chat.streaming.recoverStaleChatJob, { jobId });
+}
+
+async function startReply(turn: Turn) {
+  const { assistantMessageId, jobId } = turn.args;
+  await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, { assistantMessageId, jobId });
+}
+
+/** Runs the check scheduled at send time, as if that time had passed. */
+async function runScheduledCheck(turn: Turn) {
+  const { assistantMessageId, jobId } = turn.args;
+  await turn.t.mutation(internal.chat.streaming.settleAbandonedReply, { assistantMessageId, jobId });
+}
+
+/** Text the user can already see, saved by an action that then dies. */
+async function streamText(turn: Turn, delta: string) {
+  const { assistantMessageId, jobId } = turn.args;
+  await turn.t.mutation(internal.chat.streaming.appendAssistantStreamChunk, { assistantMessageId, jobId, delta });
+}
+
+const RELEASED = { events: [], reservation: "released", reservedUsd: 0, spentUsd: 0 };
+
+describe("a reply failed by the stale sweep", () => {
+  test("is refunded in full while queued, and never starts", async () => {
+    const turn = await queueTurn();
+    await recoverAsStale(turn);
+    const recovered = await turn.read();
+    expect(recovered).toMatchObject({ ...RELEASED, message: { status: "failed" }, job: { status: "failed" } });
+
+    await turn.runAction();
+
+    expect(mocks.doStream).not.toHaveBeenCalled();
+    expect(await turn.read()).toEqual(recovered);
+    await expect(turn.sendAgain()).resolves.toHaveProperty("jobId");
+  });
+
+  test.each(["completed", "failed", "cancelled"] as const)(
+    "is refunded while running, then charged once when the action reports %s",
+    async (report) => {
+      const turn = await queueTurn({ groundSandbox: true });
+      await startReply(turn);
+      await streamText(turn, "Visible text.");
+      await recoverAsStale(turn);
+      const recovered = await turn.read();
+      expect(recovered).toMatchObject({
+        ...RELEASED,
+        message: { status: "failed", content: "Visible text." },
+        job: { status: "failed" },
+      });
+
+      const { threadId, assistantMessageId, jobId } = turn.args;
+      const late = { assistantMessageId, jobId, finalDelta: "late", inputTokens: 9, outputTokens: 7, costUsd: 0.02 };
+      const reportLate = async () => {
+        switch (report) {
+          case "completed":
+            return await turn.t.mutation(internal.chat.streaming.finalizeAssistantReply, { ...late, threadId });
+          case "failed":
+            return await turn.t.mutation(internal.chat.streaming.failAssistantReply, { ...late, errorMessage: "late" });
+          case "cancelled":
+            return await turn.t.mutation(internal.chat.streaming.markAssistantReplyCancelled, late);
+        }
+      };
+      await reportLate();
+
+      const charged = await turn.read();
+      expect(charged).toMatchObject({ reservedUsd: 0, spentUsd: 0.02, events: [{ costUsd: 0.02, outputTokens: 7 }] });
+      expect(charged.events).toHaveLength(1);
+      expect(charged.job).toEqual(recovered.job);
+      // Only the cost of the message changes.
+      expect(charged.message).toEqual({
+        ...recovered.message,
+        estimatedInputTokens: 9,
+        estimatedOutputTokens: 7,
+        estimatedCostUsd: 0.02,
+      });
+      expect(await turn.dailyCents()).toEqual({ user: 2, repository: 2 });
+
+      await reportLate();
+      await settleAgain(turn);
+      expect(await turn.read()).toEqual(charged);
+      expect(await turn.dailyCents()).toEqual({ user: 2, repository: 2 });
+    },
+  );
+
+  test("is charged once when its action is still answering", async () => {
+    const turn = await queueTurn();
+    answerAfter(async () => {
+      await recoverAsStale(turn);
+      expect(await turn.read()).toMatchObject(RELEASED);
+    });
+    await turn.runAction();
+    const state = await turn.read();
+    expect(state).toMatchObject({
+      message: { status: "failed", estimatedOutputTokens: 10 },
+      events: [{ inputTokens: 1_000, outputTokens: 10 }],
+      reservedUsd: 0,
+    });
+    expect(state.events).toHaveLength(1);
+    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+  });
+
+  test("stops the model of an action that is still alive, and is charged once", async () => {
+    const turn = await queueTurn();
+    answerAfter(async (abortSignal) => {
+      await recoverAsStale(turn);
+      await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+    });
+    await turn.runAction();
+    const state = await turn.read();
+    // Estimated from "Done.", because an aborted request reports no usage.
+    expect(state.events).toMatchObject([{ outputTokens: 2 }]);
+    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+    expect(state).toMatchObject({ message: { status: "failed" }, job: { status: "failed" }, reservedUsd: 0 });
+  });
+
+  test("is refunded when its message was deleted while queued and its action never ran", async () => {
+    const turn = await queueTurn();
+    await turn.t.run(async (ctx) => await ctx.db.delete(turn.args.assistantMessageId));
+    await recoverAsStale(turn);
+    await expectDeletedReplyRefunded(turn);
+  });
+
+  test("is charged when its conversation is deleted before the action reports", async () => {
+    const turn = await queueTurn();
+    answerAfter(async () => {
+      await recoverAsStale(turn);
+      await turn.deleteThread();
+    });
+    await turn.runAction();
+    const state = await turn.read();
+    expect(state.events).toMatchObject([{ inputTokens: 1_000, outputTokens: 10 }]);
+    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+    expect(state.reservedUsd).toBe(0);
+  });
+});
+
+describe("a reply whose action died is settled by the check scheduled when it was sent", () => {
+  const readChecks = async (turn: Turn) =>
+    await turn.t.run(async (ctx) => {
+      const scheduled = await ctx.db.system.query("_scheduled_functions").take(20);
+      return scheduled.filter((entry) => entry.name.includes("settleAbandonedReply"));
+    });
+
+  test("the check is scheduled with the reservation, for when the action can no longer be alive", async () => {
+    const turn = await queueTurn();
+    const checks = await readChecks(turn);
+    const { assistantMessageId, jobId } = turn.args;
+    expect(checks).toHaveLength(1);
+    expect(checks[0].args).toEqual([{ assistantMessageId, jobId }]);
+    // Queued until the next sweep after its lease, then run to Convex's limit, then the last lease it renewed.
+    const longestLife = CHAT_JOB_LEASE_MS + 5 * 60_000 + 25 * 60_000 + CHAT_JOB_LEASE_MS;
+    expect(checks[0].scheduledTime - Date.now()).toBeGreaterThan(longestLife);
+  });
+
+  test.each(["thread", "single-turn", "repository"] as const)(
+    "never started and deleted (%s): releases the reservation",
+    async (deleted) => {
+      const turn = await queueTurn({ attachRepository: deleted === "repository" });
+      await { "thread": turn.deleteThread, "single-turn": turn.enableSingleTurn, "repository": turn.deleteRepository }[
+        deleted
+      ]();
+      await runScheduledCheck(turn);
+      await expectDeletedReplyRefunded(turn);
+    },
+  );
+
+  test("stopped: keeps the visible text and releases the reservation", async () => {
+    const turn = await queueTurn();
+    await startReply(turn);
+    await streamText(turn, "Visible text.");
+    await turn.stop();
+    expect((await turn.read()).reservation).toBe("reserved");
+
+    await runScheduledCheck(turn);
+
+    const state = await turn.read();
+    expect(state).toMatchObject({
+      ...RELEASED,
+      message: { status: "cancelled", content: "Visible text.", errorMessage: "Cancelled by user." },
+      job: { status: "cancelled" },
+      streams: [],
+      chunks: [],
+    });
+    await runScheduledCheck(turn);
+    expect(await turn.read()).toEqual(state);
+  });
+
+  test("not stopped: fails the reply if the sweep has not", async () => {
+    const turn = await queueTurn();
+    await startReply(turn);
+    await streamText(turn, "Visible text.");
+    await turn.t.run(async (ctx) => await ctx.db.patch(turn.args.jobId, { leaseExpiresAt: Date.now() - 1 }));
+    await runScheduledCheck(turn);
+    expect(await turn.read()).toMatchObject({
+      ...RELEASED,
+      message: { status: "failed", content: "Visible text." },
+      job: { status: "failed" },
+    });
+  });
+
+  test.each(["thread", "repository"] as const)("its %s was deleted: releases the reservation", async (deleted) => {
+    const turn = await queueTurn({ attachRepository: true });
+    await startReply(turn);
+    await (deleted === "thread" ? turn.deleteThread() : turn.deleteRepository());
+    expect((await turn.read()).reservation).toBe("reserved");
+    await runScheduledCheck(turn);
+    await expectDeletedReplyRefunded(turn);
+  });
+
+  test.each([{ stopped: false }, { stopped: true }])(
+    "leaves a reply that settled normally alone (stopped: $stopped)",
+    async ({ stopped }) => {
+      const turn = await queueTurn();
+      answerAfter(async () => (stopped ? await turn.stop() : undefined));
+      await turn.runAction();
+      const settled = await turn.read();
+      expect(settled.events).toHaveLength(1);
+      await runScheduledCheck(turn);
+      expect(await turn.read()).toMatchObject({ ...settled, job: { status: settled.job?.status } });
+    },
+  );
+});
+
+describe("a final settlement that fails", () => {
+  /** Runs the reply with an action context whose matching mutations report an error. */
+  async function runWithFailingSettlement(
+    turn: Turn,
+    settlement: string,
+    options: { failures: number; committed: boolean },
+  ) {
+    await startReply(turn);
+    let attempts = 0;
+    const ctx = {
+      runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => turn.t.query(ref, args),
+      runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
+        const fails = getFunctionName(ref) === `chat/streaming:${settlement}` && (attempts += 1) <= options.failures;
+        if (fails && !options.committed) {
+          throw new Error("Lost connection");
+        }
+        const result = await turn.t.mutation(ref, args);
+        if (fails) {
+          throw new Error("Lost connection");
+        }
+        return result;
+      },
+    } as unknown as ActionCtx;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let running = true;
+      const session = runAssistantReplySession(ctx, turn.args).finally(() => {
+        running = false;
+      });
+      session.catch(() => undefined);
+      while (running) {
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await session;
+    } finally {
+      vi.useRealTimers();
+    }
+    return attempts;
+  }
+
+  /** Waits for the poll, so the action settles the reply as cancelled itself. */
+  async function stopAndAwaitAbort(turn: Turn, abortSignal: AbortSignal | undefined) {
+    await turn.stop();
+    await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+  }
+
+  test.each(
+    [
+      { settlement: "finalizeAssistantReply", status: "completed", outputTokens: 10 },
+      // Estimated from "Done.", because an aborted request reports no usage.
+      { settlement: "markAssistantReplyCancelled", status: "cancelled", outputTokens: 2 },
+      { settlement: "failAssistantReply", status: "failed", outputTokens: 10 },
+    ].flatMap((scenario) => [
+      { ...scenario, committed: false },
+      { ...scenario, committed: true },
+    ]),
+  )(
+    "is retried without charging or writing twice ($settlement, committed: $committed)",
+    async ({ settlement, status, outputTokens, committed }) => {
+      const turn = await queueTurn();
+      answerAfter(async (abortSignal) =>
+        status === "cancelled" ? await stopAndAwaitAbort(turn, abortSignal) : undefined,
+      );
+      if (status === "failed") {
+        // A write in the middle of the reply fails it, while the model still reports its usage.
+        const mutation = turn.t.mutation.bind(turn.t);
+        vi.spyOn(turn.t, "mutation").mockImplementation((async (
+          ref: FunctionReference<"mutation">,
+          args: Record<string, unknown>,
+        ) => {
+          if (getFunctionName(ref) === "chat/streaming:markAssistantFirstContentAt") {
+            throw new Error("Lost connection");
+          }
+          return await mutation(ref, args);
+        }) as typeof turn.t.mutation);
+      }
+
+      const attempts = await runWithFailingSettlement(turn, settlement, { failures: 2, committed });
+
+      expect(attempts).toBe(3);
+      const state = await turn.read();
+      expect(state).toMatchObject({
+        message: { status, content: "Done." },
+        job: { status },
+        streams: [],
+        events: [{ outputTokens }],
+        reservation: "settled",
+        reservedUsd: 0,
+      });
+      expect(state.events).toHaveLength(1);
+      expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+    },
+  );
+
+  test("for good is left to the scheduled check", async () => {
+    const turn = await queueTurn();
+    answerAfter(async (abortSignal) => await stopAndAwaitAbort(turn, abortSignal));
+    await expect(
+      runWithFailingSettlement(turn, "markAssistantReplyCancelled", { failures: Infinity, committed: false }),
+    ).rejects.toThrow("Lost connection");
+    expect((await turn.read()).reservation).toBe("reserved");
+    await runScheduledCheck(turn);
+    expect(await turn.read()).toMatchObject({ ...RELEASED, message: { status: "cancelled" } });
   });
 });

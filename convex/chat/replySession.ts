@@ -39,7 +39,7 @@ import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { getSandboxFsClient } from "../daytona";
 import { SandboxPreparationError } from "../lib/sandboxLiveness";
-import { emitMetric, logInfo } from "../lib/observability";
+import { emitMetric, logInfo, logWarn } from "../lib/observability";
 import { hasProviderApiKey, providerApiKeyEnvVar } from "../lib/providerEnv";
 import type { ReplyTurnContext } from "./context";
 import { resolveModelForReply } from "./modelSelection";
@@ -174,6 +174,34 @@ export interface ReplySessionInput {
   jobId: Id<"jobs">;
 }
 
+/** Waits between attempts to write a reply's final settlement. */
+const SETTLEMENT_RETRY_DELAYS_MS = [500, 2_000];
+
+/**
+ * Write a final settlement, retrying when it fails.
+ *
+ * Convex already retries `runMutation` from a Node action when the connection
+ * fails, without running it twice. This covers what it does not: an error thrown
+ * by the mutation itself, and an outage longer than its own retries. A failed
+ * attempt may still have committed, so every settlement mutation must leave an
+ * already settled reply as it is. If nothing can be written, the stale sweep or
+ * `settleAbandonedReply` takes over.
+ */
+async function retrySettlement<T>(write: () => Promise<T>): Promise<T> {
+  for (const delayMs of SETTLEMENT_RETRY_DELAYS_MS) {
+    try {
+      return await write();
+    } catch (error) {
+      logWarn("chat", "reply_settlement_retry", {
+        delayMs,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return await write();
+}
+
 export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessionInput): Promise<void> {
   // Start the session timer at action entry. The window measured is
   // "action start → terminal-state finalize", so dashboards alerting
@@ -234,16 +262,18 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
   // The message or job was deleted mid-reply, so the terminal mutations can no
   // longer tell whom to charge. Settle with what this action knows.
   const exitOrphaned = async (usage?: GatewayUsage): Promise<void> => {
-    await ctx.runMutation(internal.chat.streaming.settleOrphanedReplyUsage, {
-      assistantMessageId: args.assistantMessageId,
-      jobId: args.jobId,
-      payer,
-      inputTokens: usage?.inputTokens,
-      outputTokens: usage?.outputTokens,
-      cachedInputTokens: usage?.cachedInputTokens,
-      reasoningTokens: usage?.reasoningTokens,
-      costUsd: usage?.costUsd,
-    });
+    await retrySettlement(() =>
+      ctx.runMutation(internal.chat.streaming.settleOrphanedReplyUsage, {
+        assistantMessageId: args.assistantMessageId,
+        jobId: args.jobId,
+        payer,
+        inputTokens: usage?.inputTokens,
+        outputTokens: usage?.outputTokens,
+        cachedInputTokens: usage?.cachedInputTokens,
+        reasoningTokens: usage?.reasoningTokens,
+        costUsd: usage?.costUsd,
+      }),
+    );
     emitSessionExit("aborted_orphan", usage);
   };
 
@@ -252,18 +282,20 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     reason?: string;
     usage?: GatewayUsage;
   }): Promise<void> => {
-    const result = await ctx.runMutation(internal.chat.streaming.markAssistantReplyCancelled, {
-      assistantMessageId: args.assistantMessageId,
-      jobId: args.jobId,
-      finalDelta: cancelArgs.finalDelta,
-      flushedLength: streamController.getFlushedLength(),
-      reason: cancelArgs.reason,
-      inputTokens: cancelArgs.usage?.inputTokens,
-      outputTokens: cancelArgs.usage?.outputTokens,
-      cachedInputTokens: cancelArgs.usage?.cachedInputTokens,
-      reasoningTokens: cancelArgs.usage?.reasoningTokens,
-      costUsd: cancelArgs.usage?.costUsd,
-    });
+    const result = await retrySettlement(() =>
+      ctx.runMutation(internal.chat.streaming.markAssistantReplyCancelled, {
+        assistantMessageId: args.assistantMessageId,
+        jobId: args.jobId,
+        finalDelta: cancelArgs.finalDelta,
+        flushedLength: streamController.getFlushedLength(),
+        reason: cancelArgs.reason,
+        inputTokens: cancelArgs.usage?.inputTokens,
+        outputTokens: cancelArgs.usage?.outputTokens,
+        cachedInputTokens: cancelArgs.usage?.cachedInputTokens,
+        reasoningTokens: cancelArgs.usage?.reasoningTokens,
+        costUsd: cancelArgs.usage?.costUsd,
+      }),
+    );
     if (result === "orphaned") {
       await exitOrphaned(cancelArgs.usage);
       return;
@@ -313,18 +345,20 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     syncStreamTelemetry();
     switch (outcome.kind) {
       case "completed": {
-        const result = await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
-          threadId: args.threadId,
-          assistantMessageId: args.assistantMessageId,
-          jobId: args.jobId,
-          finalDelta: outcome.finalDelta,
-          inputTokens: outcome.usage.inputTokens,
-          outputTokens: outcome.usage.outputTokens,
-          cachedInputTokens: outcome.usage.cachedInputTokens,
-          reasoningTokens: outcome.usage.reasoningTokens,
-          costUsd: outcome.usage.costUsd,
-          citationMap,
-        });
+        const result = await retrySettlement(() =>
+          ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
+            threadId: args.threadId,
+            assistantMessageId: args.assistantMessageId,
+            jobId: args.jobId,
+            finalDelta: outcome.finalDelta,
+            inputTokens: outcome.usage.inputTokens,
+            outputTokens: outcome.usage.outputTokens,
+            cachedInputTokens: outcome.usage.cachedInputTokens,
+            reasoningTokens: outcome.usage.reasoningTokens,
+            costUsd: outcome.usage.costUsd,
+            citationMap,
+          }),
+        );
         if (result === "orphaned") {
           await exitOrphaned(outcome.usage);
           return;
@@ -345,18 +379,20 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
         break;
       }
       case "failed": {
-        const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
-          assistantMessageId: args.assistantMessageId,
-          jobId: args.jobId,
-          errorMessage: outcome.errorMessage,
-          finalDelta: outcome.finalDelta,
-          flushedLength: streamController.getFlushedLength(),
-          inputTokens: outcome.usage.inputTokens,
-          outputTokens: outcome.usage.outputTokens,
-          cachedInputTokens: outcome.usage.cachedInputTokens,
-          reasoningTokens: outcome.usage.reasoningTokens,
-          costUsd: outcome.usage.costUsd,
-        });
+        const result = await retrySettlement(() =>
+          ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+            assistantMessageId: args.assistantMessageId,
+            jobId: args.jobId,
+            errorMessage: outcome.errorMessage,
+            finalDelta: outcome.finalDelta,
+            flushedLength: streamController.getFlushedLength(),
+            inputTokens: outcome.usage.inputTokens,
+            outputTokens: outcome.usage.outputTokens,
+            cachedInputTokens: outcome.usage.cachedInputTokens,
+            reasoningTokens: outcome.usage.reasoningTokens,
+            costUsd: outcome.usage.costUsd,
+          }),
+        );
         if (result === "orphaned") {
           await exitOrphaned(outcome.usage);
           return;
@@ -453,13 +489,15 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
         userPrompt,
         providerApiKeyEnvVar(modelChoice.provider),
       );
-      const result = await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
-        threadId: args.threadId,
-        assistantMessageId: args.assistantMessageId,
-        jobId: args.jobId,
-        finalDelta: heuristicAnswer,
-        citationMap: persistedCitationMap,
-      });
+      const result = await retrySettlement(() =>
+        ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
+          threadId: args.threadId,
+          assistantMessageId: args.assistantMessageId,
+          jobId: args.jobId,
+          finalDelta: heuristicAnswer,
+          citationMap: persistedCitationMap,
+        }),
+      );
       if (result === "orphaned") {
         await exitOrphaned();
         return;
@@ -495,12 +533,14 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
             reason: error.reason,
           });
         }
-        const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
-          assistantMessageId: args.assistantMessageId,
-          jobId: args.jobId,
-          errorMessage: LIVE_SOURCE_PREP_FAILED_MESSAGE,
-          finalDelta: streamController.getBufferedText(),
-        });
+        const result = await retrySettlement(() =>
+          ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+            assistantMessageId: args.assistantMessageId,
+            jobId: args.jobId,
+            errorMessage: LIVE_SOURCE_PREP_FAILED_MESSAGE,
+            finalDelta: streamController.getBufferedText(),
+          }),
+        );
         if (result === "orphaned") {
           await exitOrphaned();
           return;
@@ -539,18 +579,20 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     if (await exitIfCancellationSettled(usage)) {
       return;
     }
-    const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
-      assistantMessageId: args.assistantMessageId,
-      jobId: args.jobId,
-      errorMessage: formatReplyStreamError(error),
-      finalDelta: streamController.getBufferedText(),
-      flushedLength: streamController.getFlushedLength(),
-      inputTokens: usage?.inputTokens,
-      outputTokens: usage?.outputTokens,
-      cachedInputTokens: usage?.cachedInputTokens,
-      reasoningTokens: usage?.reasoningTokens,
-      costUsd: usage?.costUsd,
-    });
+    const result = await retrySettlement(() =>
+      ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+        assistantMessageId: args.assistantMessageId,
+        jobId: args.jobId,
+        errorMessage: formatReplyStreamError(error),
+        finalDelta: streamController.getBufferedText(),
+        flushedLength: streamController.getFlushedLength(),
+        inputTokens: usage?.inputTokens,
+        outputTokens: usage?.outputTokens,
+        cachedInputTokens: usage?.cachedInputTokens,
+        reasoningTokens: usage?.reasoningTokens,
+        costUsd: usage?.costUsd,
+      }),
+    );
     if (result === "orphaned") {
       await exitOrphaned(usage);
       return;

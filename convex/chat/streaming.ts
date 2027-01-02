@@ -21,6 +21,7 @@ import {
   failRunningJob,
   failStaleActiveJob,
   isJobStaleAndRecoverable,
+  isTerminalJobStatus,
   markQueuedJobRunning,
   refreshRunningJobLease,
   updateRunningJobProgress,
@@ -122,7 +123,7 @@ async function settleChatReplyUsage(
     occurredAtMs: number;
     usage: TerminalUsage | undefined;
   },
-): Promise<void> {
+): Promise<{ recorded: boolean }> {
   const { ownerTokenIdentifier, groundSandbox: isSandboxReply } = args.payer;
   const repositoryId = isSandboxReply ? args.payer.repositoryId : null;
 
@@ -142,17 +143,44 @@ async function settleChatReplyUsage(
     },
   });
 
-  if (!isSandboxReply || settlement.settledCents === null) {
-    return;
+  if (isSandboxReply && settlement.settledCents !== null) {
+    logInfo("chat", "sandbox_cost_settled", {
+      jobId: args.jobId,
+      assistantMessageId: args.assistantMessageId,
+      ownerTokenIdentifier,
+      repositoryId,
+      cents: settlement.settledCents,
+    });
   }
+  return { recorded: settlement.recorded };
+}
 
-  logInfo("chat", "sandbox_cost_settled", {
+/** {@link settleChatReplyUsage} for a reply whose message still names the payer. */
+async function settleMessageUsage(
+  ctx: MutationCtx,
+  args: { jobId: Id<"jobs">; message: Doc<"messages">; occurredAtMs: number; usage: TerminalUsage | undefined },
+): Promise<{ recorded: boolean }> {
+  const { message, usage } = args;
+  const groundSandbox = message.groundSandbox === true;
+  const thread = groundSandbox ? await ctx.db.get(message.threadId) : null;
+  const settlement = await settleChatReplyUsage(ctx, {
     jobId: args.jobId,
-    assistantMessageId: args.assistantMessageId,
-    ownerTokenIdentifier,
-    repositoryId,
-    cents: settlement.settledCents,
+    assistantMessageId: message._id,
+    payer: {
+      ownerTokenIdentifier: message.ownerTokenIdentifier,
+      groundSandbox,
+      repositoryId: thread?.repositoryId ?? null,
+    },
+    occurredAtMs: args.occurredAtMs,
+    usage,
   });
+  // Nothing new was recorded for a repeated settlement, so it must not add to the
+  // session's spend again.
+  await recordSandboxSessionActivityForReply(ctx, {
+    assistantMessage: message,
+    costUsd: settlement.recorded ? usage?.costUsd : undefined,
+  });
+  return settlement;
 }
 
 async function recordSandboxSessionActivityForReply(
@@ -424,7 +452,8 @@ function resolveTerminalOutcome(job: Doc<"jobs"> | null, outcome: TerminalOutcom
  * What {@link applyTerminalSettlement} did:
  *
  *   - `applied`  — the terminal transition took effect.
- *   - `skipped`  — the job was already in an incompatible terminal state.
+ *   - `skipped`  — the job was already in an incompatible terminal state. Usage
+ *                  that nobody recorded yet is still settled.
  *   - `orphaned` — the message or job was deleted, so the usage is NOT settled.
  *                  The action must follow up with `settleOrphanedReplyUsage`.
  */
@@ -448,7 +477,9 @@ type TerminalSettlementResult = "applied" | "skipped" | "orphaned";
  *   1. **Idempotency vs already-terminal jobs.** A late `finalize` after
  *      the same job already failed must leave the failed state intact:
  *      the per-kind job transition returns null → the helper returns
- *      `skipped` before patching the message. The exception is a job the
+ *      `skipped` before patching the message. Its usage is still settled,
+ *      because stale recovery can fail a job whose action is alive and only
+ *      reports what it spent later. The exception is a job the
  *      user cancelled moments earlier, which is settled as `cancelled`
  *      (see {@link resolveTerminalOutcome}). The `cancelled` path further
  *      distinguishes "job is in a different terminal state" (return
@@ -522,6 +553,25 @@ export async function applyTerminalSettlement(
       })
     : undefined;
 
+  // The job ended before the action reported: keep its status and text, and only
+  // record what the reply cost. A no-op when that usage is already recorded.
+  const settleLateReport = async (usage: TerminalUsage | undefined): Promise<TerminalSettlementResult> => {
+    if (!message) {
+      return "orphaned";
+    }
+    const { recorded } = await settleMessageUsage(ctx, { jobId: outcome.jobId, message, occurredAtMs: now, usage });
+    if (recorded) {
+      await ctx.db.patch(message._id, {
+        estimatedInputTokens: usage?.inputTokens,
+        estimatedOutputTokens: usage?.outputTokens,
+        estimatedCachedInputTokens: usage?.cachedInputTokens,
+        estimatedReasoningTokens: usage?.reasoningTokens,
+        estimatedCostUsd: usage?.costUsd,
+      });
+    }
+    return "skipped";
+  };
+
   try {
     switch (outcome.kind) {
       case "completed": {
@@ -550,7 +600,7 @@ export async function applyTerminalSettlement(
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!completedJob) {
-          return job ? "skipped" : "orphaned";
+          return job ? await settleLateReport(outcome.usage) : "orphaned";
         }
         const finalContent = `${streamSnapshot?.content ?? message.content}${outcome.finalDelta}`;
         // Citation lint runs against the finalized content *before* the
@@ -609,7 +659,7 @@ export async function applyTerminalSettlement(
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!failedJob) {
-          return job && message ? "skipped" : "orphaned";
+          return job ? await settleLateReport(outcome.usage) : "orphaned";
         }
         if (message) {
           const streamedContent = joinStreamedText(streamSnapshot?.content ?? message.content, outcome);
@@ -669,7 +719,7 @@ export async function applyTerminalSettlement(
             // Job exists in a different terminal state (completed /
             // failed). Leave it alone — re-patching the message would
             // overwrite that path's bubble copy.
-            return "skipped";
+            return await settleLateReport(outcome.usage);
           }
           logWarn("chat", "cancel_job_missing", {
             assistantMessageId: outcome.assistantMessageId,
@@ -731,21 +781,16 @@ export async function applyTerminalSettlement(
             timeToFirstTokenMs,
           });
         }
-        // Stale-recovery deliberately does NOT settle cost against the
-        // daily cap. The action that stalled never reached the
-        // finalize / fail mutation, so we have no reliable usage data
-        // — recording an arbitrary fixed cost would either double-
-        // count (if the action actually completed and the settlement
-        // landed before the crash) or under-count (if it stalled mid-
-        // stream after burning many tokens). Logged so ops can
-        // correlate billing reconciliation findings with stale-recovery
-        // events.
+        // Stale-recovery deliberately does NOT charge anything: the action
+        // has not reported its usage, and a fixed amount would be a guess.
+        // Logged so ops can correlate billing reconciliation findings with
+        // stale-recovery events.
         if (message && message.groundSandbox === true) {
           logWarn("chat", "sandbox_cost_settlement_skipped_on_stale_recovery", {
             jobId: outcome.jobId,
             assistantMessageId: message._id,
             ownerTokenIdentifier: message.ownerTokenIdentifier,
-            hint: "Action never reported usage; daily cap not charged for this stalled reply.",
+            hint: "Action has not reported usage; it is charged only if the action still does.",
           });
         }
         const failedJob = await failStaleActiveJob(ctx, {
@@ -757,6 +802,14 @@ export async function applyTerminalSettlement(
         if (!failedJob) {
           return "skipped";
         }
+        // A queued reply never starts after this, so its reservation is simply
+        // returned. A running one may still have a live action; if that reports
+        // usage later, `settleLateReport` charges it.
+        // If the message was deleted, the stream row still names the reply.
+        const replyId = message?._id ?? stream?.assistantMessageId;
+        if (replyId) {
+          await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(replyId));
+        }
         break;
       }
     }
@@ -764,31 +817,14 @@ export async function applyTerminalSettlement(
     // Settle the cost AFTER the message + job patches commit their
     // statuses. Doing it last means a hypothetical settle failure
     // never blocks the message's terminal-state write, which is the
-    // user-visible part of finalize. Stale recovery skips this
-    // entirely (see the per-kind comment above). Without usage this releases
-    // the budget reservation.
+    // user-visible part of finalize. Stale recovery has no usage and released
+    // the reservation above. Without usage this releases it too.
     if (outcome.kind !== "stale") {
       if (!message) {
         return "orphaned";
       }
-      const groundSandbox = message.groundSandbox === true;
-      const thread = groundSandbox ? await ctx.db.get(message.threadId) : null;
       const usage = usageForChatRollup(outcome, message);
-      await settleChatReplyUsage(ctx, {
-        jobId: outcome.jobId,
-        assistantMessageId: outcome.assistantMessageId,
-        payer: {
-          ownerTokenIdentifier: message.ownerTokenIdentifier,
-          groundSandbox,
-          repositoryId: thread?.repositoryId ?? null,
-        },
-        occurredAtMs: now,
-        usage,
-      });
-      await recordSandboxSessionActivityForReply(ctx, {
-        assistantMessage: message,
-        costUsd: usage?.costUsd,
-      });
+      await settleMessageUsage(ctx, { jobId: outcome.jobId, message, occurredAtMs: now, usage });
     }
 
     return "applied";
@@ -902,6 +938,17 @@ export const getMessageToolCallEvents = query({
   },
 });
 
+/**
+ * Whether this is the first event of a new half-lease period, counted from the
+ * start of the stream. Renewing once in each period keeps the lease alive without
+ * patching the job for every chunk. Time since the last event would not do:
+ * steady text never leaves a gap, so its lease would run out mid-answer.
+ */
+function isLeaseRefreshDue(stream: Doc<"messageStreams">, now: number): boolean {
+  const period = (time: number) => Math.floor((time - stream.startedAt) / (CHAT_JOB_LEASE_MS / 2));
+  return period(now) > period(stream.lastAppendedAt);
+}
+
 export const markAssistantReplyRunning = internalMutation({
   args: {
     assistantMessageId: v.id("messages"),
@@ -1002,17 +1049,8 @@ export const appendAssistantStreamChunk = internalMutation({
       lastAppendedAt: now,
     });
 
-    // Refresh job lease so long streams don't get marked stale by
-    // recoverStaleChatJob mid-flight. We piggy-back the previous
-    // `stream.lastAppendedAt` (which is updated in lockstep with the lease in
-    // markAssistantReplyRunning and on each successful append) as a free
-    // proxy for "when did we last refresh the lease?". If less than half a
-    // lease window has passed we skip the write — at the per-flush cadence
-    // (~once per STREAM_FLUSH_THRESHOLD chars) this saves one job patch per
-    // chunk for the typical sub-minute reply while still guaranteeing the
-    // lease is renewed well before it expires on long-running streams.
-    const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-    if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+    // Keep a long stream from being marked stale by `recoverStaleChatJob`.
+    if (isLeaseRefreshDue(stream, now)) {
       await refreshRunningJobLease(ctx, {
         jobId: args.jobId,
         expectedKind: "chat",
@@ -1052,16 +1090,12 @@ export const markAssistantFirstContentAt = internalMutation({
  * sequence ordering across multiple writers, and the volume never
  * justifies the per-row overhead of a sibling table.
  *
- * Side-effect: refreshes the chat job lease using the same half-window
- * heuristic `appendAssistantToolCallEvent` applies. Reasoning-heavy
+ * Side-effect: refreshes the chat job lease, as text and tool events do
+ * (`isLeaseRefreshDue`). Reasoning-heavy
  * replies can spend 5+ minutes thinking before any text or tool event
  * fires; without this refresh a long reasoning trace would let the
  * initial 10-minute lease expire and `recoverStaleChatJob` would mark a
- * healthy in-flight job stale. We adopt the tool-event pattern
- * (`lastAppendedAt` only advances on successful lease refresh) rather
- * than the text-chunk pattern (`lastAppendedAt` always advances) so the
- * marker tracks actual refresh times — a subsequent text flush still
- * sees the correct staleness window and refreshes when needed.
+ * healthy in-flight job stale.
  *
  * Defensive against late events on a stream that has already finalized
  * (the message can race ahead of in-flight `runMutation` calls): a
@@ -1111,8 +1145,7 @@ export const appendAssistantReasoningDelta = internalMutation({
     });
 
     const now = Date.now();
-    const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-    if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+    if (isLeaseRefreshDue(stream, now)) {
       const refreshedJob = await refreshRunningJobLease(ctx, {
         jobId: args.jobId,
         expectedKind: "chat",
@@ -1255,16 +1288,12 @@ export const appendAssistantToolCallEvent = internalMutation({
       occurredAt: args.occurredAt,
     });
 
-    // Lease refresh, mirroring `appendAssistantStreamChunk`. We bump
-    // `messageStreams.lastAppendedAt` alongside the lease so the half-window
-    // heuristic stays consistent across both event types — without that,
-    // a tool-call burst followed immediately by stream chunks could refresh
-    // the lease twice in the same window.
+    // Lease refresh, as in `appendAssistantStreamChunk`. `lastAppendedAt` moves
+    // with the lease so one period does not renew it twice.
     const stream = await getMessageStreamByAssistantMessageId(ctx, args.assistantMessageId);
     if (stream) {
       const now = Date.now();
-      const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-      if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+      if (isLeaseRefreshDue(stream, now)) {
         const refreshedJob = await refreshRunningJobLease(ctx, {
           jobId: args.jobId,
           expectedKind: "chat",
@@ -1381,7 +1410,7 @@ export const failAssistantReply = internalMutation({
  * Minimal, hot-path query the generation action polls to discover
  * whether the user has requested cancellation of the in-flight reply.
  *
- * Kept as a tiny `internalQuery` (a single `ctx.db.get` and three field reads)
+ * Kept as a tiny `internalQuery` (two `ctx.db.get` calls)
  * rather than reusing a fatter `getJob` query because it runs every
  * `CANCELLATION_POLL_INTERVAL_MS` while the LLM streams — a typical 30 s
  * sandbox-mode reply will issue ~30 of these. Returning `{ cancelled,
@@ -1390,16 +1419,25 @@ export const failAssistantReply = internalMutation({
  * negligible) and discourages callers from peeking at unrelated job state on
  * the cancel hot path.
  *
+ * `cancelled` covers every job that has ended: usually the user's Stop, but also
+ * the stale sweep failing a reply whose action is still alive. Nobody will see
+ * more output, and the terminal mutation keeps the status the job already has.
+ *
+ * `jobMissing` also covers a reply whose message was deleted with its
+ * conversation while the job row stayed: nobody can see the answer any more, so
+ * the model must stop.
+ *
  * `jobMissing` is exposed (rather than treated as a silent `cancelled = true`)
  * so the action can distinguish "user explicitly cancelled" — which means
  * `cancelInFlightReply` already wrote the `cancelled` status to the assistant
- * message and the action just needs to bow out — from "job row was deleted by
- * a concurrent repo cascade", where no row is left to patch and the action
+ * message and the action just needs to bow out — from "the reply was deleted by
+ * a concurrent cascade", where no row is left to patch and the action
  * settles the usage through `settleOrphanedReplyUsage`.
  */
 export const getJobCancellationStatus = internalQuery({
   args: {
     jobId: v.id("jobs"),
+    assistantMessageId: v.optional(v.id("messages")),
   },
   returns: jobCancellationStatusValidator,
   handler: async (ctx, args): Promise<{ cancelled: boolean; jobMissing: boolean }> => {
@@ -1407,10 +1445,9 @@ export const getJobCancellationStatus = internalQuery({
     if (!job) {
       return { cancelled: false, jobMissing: true };
     }
-    return {
-      cancelled: job.status === "cancelled",
-      jobMissing: false,
-    };
+    const messageMissing =
+      args.assistantMessageId !== undefined && (await ctx.db.get(args.assistantMessageId)) === null;
+    return { cancelled: isTerminalJobStatus(job.status), jobMissing: messageMissing };
   },
 });
 
@@ -1535,9 +1572,33 @@ export const settleOrphanedReplyUsage = internalMutation({
     } else {
       await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(assistantMessageId));
     }
+    // Only the message may be gone, and nothing else would end the job.
+    await failRunningJob(ctx, {
+      jobId,
+      expectedKind: "chat",
+      completedAt: Date.now(),
+      errorMessage: "The conversation was deleted before the reply finished.",
+    });
     return null;
   },
 });
+
+async function recoverStaleReply(ctx: MutationCtx, args: { jobId: Id<"jobs">; errorMessage?: string }): Promise<void> {
+  const job = await ctx.db.get(args.jobId);
+  // Eligibility pre-check stays at the call site so we skip every
+  // read (message lookup, fold/drain, stream load) when the job is
+  // not actually stale. `failStaleActiveJob` inside the shared
+  // settlement re-checks the lease as a second-level guard.
+  if (!isJobStaleAndRecoverable(job, Date.now(), { expectedKind: "chat" })) {
+    return;
+  }
+
+  await applyTerminalSettlement(ctx, {
+    kind: "stale",
+    jobId: args.jobId,
+    errorMessage: args.errorMessage ?? STALE_CHAT_JOB_ERROR_MESSAGE,
+  });
+}
 
 export const recoverStaleChatJob = internalMutation({
   args: {
@@ -1545,20 +1606,39 @@ export const recoverStaleChatJob = internalMutation({
     errorMessage: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const now = Date.now();
-    const job = await ctx.db.get(args.jobId);
-    // Eligibility pre-check stays at the call site so we skip every
-    // read (message lookup, fold/drain, stream load) when the job is
-    // not actually stale. `failStaleActiveJob` inside the shared
-    // settlement re-checks the lease as a second-level guard.
-    if (!isJobStaleAndRecoverable(job, now, { expectedKind: "chat" })) {
-      return;
-    }
+    await recoverStaleReply(ctx, args);
+  },
+});
 
-    await applyTerminalSettlement(ctx, {
-      kind: "stale",
-      jobId: args.jobId,
-      errorMessage: args.errorMessage ?? STALE_CHAT_JOB_ERROR_MESSAGE,
-    });
+/**
+ * Settle a reply whose action died, or never ran. Scheduled with the reservation,
+ * for a time when the action can no longer be alive, and a no-op for a reply that
+ * settled.
+ *
+ * The stale sweep only finds active jobs that still have their message. A reply
+ * that was stopped, or whose conversation or repository was deleted, would
+ * otherwise hold its reservation until the billing cycle ends.
+ */
+export const settleAbandonedReply = internalMutation({
+  args: {
+    assistantMessageId: v.id("messages"),
+    jobId: v.id("jobs"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args): Promise<null> => {
+    const message = await ctx.db.get(args.assistantMessageId);
+    // Settling always fills the content; see the `cancelled` case above.
+    if (message?.status === "cancelled" && !message.content) {
+      await applyTerminalSettlement(ctx, {
+        kind: "cancelled",
+        assistantMessageId: args.assistantMessageId,
+        jobId: args.jobId,
+        reason: message.errorMessage || "Cancelled by user.",
+      });
+    } else {
+      await recoverStaleReply(ctx, { jobId: args.jobId });
+    }
+    await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(args.assistantMessageId));
+    return null;
   },
 });

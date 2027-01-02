@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { convexTest } from "convex-test";
 import { api, internal } from "./_generated/api";
 import { CASCADE_BATCH_SIZE, MESSAGE_STREAM_COMPACT_CHUNK_THRESHOLD } from "./lib/constants";
+import { CHAT_JOB_LEASE_MS } from "./lib/rateLimit";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -98,6 +99,46 @@ describe("chat streaming lifecycle", () => {
     const afterLateAppend = await t.run(async (ctx) => (await ctx.db.get(jobId))!.leaseExpiresAt!);
     expect(afterLateAppend).toBeGreaterThan(afterFirstAppend);
   });
+
+  test.each(["text", "reasoning", "text and reasoning", "text and tool calls"])(
+    "a reply that keeps sending %s for 30 minutes never loses its lease",
+    async (kind) => {
+      const ownerTokenIdentifier = "user|steady-stream";
+      const t = convexTest(schema, modules);
+      const { jobId, assistantMessageId } = await createStreamingFixture(t, ownerTokenIdentifier, "steady-stream");
+      // The fixture's lease is shorter than the one a running reply gets.
+      await t.run(async (ctx) => await ctx.db.patch(jobId, { leaseExpiresAt: Date.now() + CHAT_JOB_LEASE_MS }));
+
+      for (let sent = 0; sent < 40; sent += 1) {
+        vi.advanceTimersByTime(45_000);
+        const isLeased = await t.run(async (ctx) => (await ctx.db.get(jobId))!.leaseExpiresAt! > Date.now());
+        expect(isLeased).toBe(true);
+        if (kind === "text" || (kind !== "reasoning" && sent % 2 === 0)) {
+          await t.mutation(internal.chat.streaming.appendAssistantStreamChunk, {
+            assistantMessageId,
+            jobId,
+            delta: "a",
+          });
+        } else if (kind === "text and tool calls") {
+          await t.mutation(internal.chat.streaming.appendAssistantToolCallEvent, {
+            assistantMessageId,
+            jobId,
+            type: "start",
+            toolCallId: `call-${sent}`,
+            toolName: "read",
+            inputSummary: "{}",
+            occurredAt: Date.now(),
+          });
+        } else {
+          await t.mutation(internal.chat.streaming.appendAssistantReasoningDelta, {
+            assistantMessageId,
+            jobId,
+            delta: "a",
+          });
+        }
+      }
+    },
+  );
 
   test("time to first token is exposed live and persisted at finalize", async () => {
     const ownerTokenIdentifier = "user|stream-ttft";

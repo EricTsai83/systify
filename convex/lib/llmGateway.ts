@@ -77,6 +77,7 @@ import { getCatalogEntry, isSupportedReasoningEffort } from "./llmCatalog";
 import type { LlmProvider, NormalizedUsage } from "./llmProvider";
 import { estimateCostUsd } from "./llmPricing";
 import { emitMetric, logWarn } from "./observability";
+import { meterModel, type PartialStreamUsage } from "./streamMeter";
 import { withLlmRetry } from "./withLlmRetry";
 
 /**
@@ -100,14 +101,18 @@ export interface LlmCallContext {
  * Per-step hook passed through to `streamText` / `generateText`. The chat
  * path uses this to inject a "you have X of N tool steps left" reminder
  * into the system prompt of every step after the first, and to check for a
- * cancellation right before the first request.
+ * cancellation or a failed step right before the next request.
  *
  * Defined as a narrow callback type (rather than re-exporting the AI
  * SDK's `PrepareStepCallback`) so non-gateway call sites don't have to
  * import the SDK to pass this through.
  */
 type PrepareStepResult = { system?: string } | undefined;
-export type PrepareStepCallback = (args: { stepNumber: number }) => PrepareStepResult | Promise<PrepareStepResult>;
+export type PrepareStepCallback = (args: {
+  stepNumber: number;
+  /** The steps that have ended, oldest first. */
+  steps: Pick<StepResult<ToolSet>, "finishReason" | "usage">[];
+}) => PrepareStepResult | Promise<PrepareStepResult>;
 
 /**
  * Arguments forwarded to the SDK call. `reasoningEffort` is a
@@ -166,7 +171,10 @@ export interface LlmGenerateObjectResult<TObject> {
  * also waiting for the slot release.
  */
 export interface LlmStreamResult {
-  /** Delta stream — mirrors `StreamTextResult.fullStream`. */
+  /**
+   * Delta stream — mirrors `StreamTextResult.fullStream`, but ends at most
+   * {@link ABORT_SETTLE_TIMEOUT_MS} after `abort()`.
+   */
   fullStream: AsyncIterable<TextStreamPart<ToolSet>>;
   /** Settles with the concatenated assistant text. */
   finalText: Promise<string>;
@@ -174,11 +182,27 @@ export interface LlmStreamResult {
   finalUsage: Promise<NormalizedUsage>;
   /** Settles with cost USD (undefined when pricing missed). */
   finalCostUsd: Promise<number | undefined>;
+  /**
+   * What the provider has reported so far, for a stream that ended without totals:
+   * an abort or a failure drops them, even for steps that finished.
+   */
+  partialUsage: () => PartialStreamUsage;
   /** Settles with the step trace. */
   finalSteps: Promise<StepResult<ToolSet>[]>;
-  /** Caller-invokable cancellation. Idempotent. */
+  /**
+   * Caller-invokable cancellation. Idempotent. Anything still unsettled
+   * {@link ABORT_SETTLE_TIMEOUT_MS} later is given up on: `fullStream` ends, the
+   * `final*` promises reject and the concurrency slot is released.
+   */
   abort: () => void;
 }
+
+/**
+ * How long an aborted stream may take to wind down. The SDK reports an abort
+ * only after its pending read returns, so a provider that ignores the abort or a
+ * tool that never returns would otherwise hold the caller and the slot forever.
+ */
+const ABORT_SETTLE_TIMEOUT_MS = 5_000;
 
 /**
  * Discriminated rate-limit error. Thrown by the gateway before any
@@ -487,6 +511,12 @@ export async function streamViaGateway(
   await acquireConcurrencyOrThrow(ctx, callCtx);
 
   const abortController = new AbortController();
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
+  let hasSettled = false;
+  let notifyAbortTimedOut = () => {};
+  const abortTimedOut = new Promise<void>((resolve) => {
+    notifyAbortTimedOut = resolve;
+  });
   // streamText is synchronous — returns the StreamTextResult
   // immediately; the stream itself is consumed via the
   // AsyncIterable on `.fullStream`. We need NOT use `withLlmRetry`
@@ -494,12 +524,14 @@ export async function streamViaGateway(
   // and replaying the prompt; the chat / system-design call sites
   // surface stream errors directly to the user / job recorder.
   let sdkResult: StreamTextResult<ToolSet, never>;
+  let meter: ReturnType<typeof meterModel>;
   try {
+    meter = meterModel(getSdkModel(callCtx.provider, callCtx.modelName));
     sdkResult = streamText({
-      model: getSdkModel(callCtx.provider, callCtx.modelName),
+      model: meter.model,
       system: args.system,
       prompt: args.prompt,
-      ...(args.tools ? { tools: args.tools } : {}),
+      ...(args.tools ? { tools: meter.guardTools(args.tools) } : {}),
       ...(args.stopWhen ? { stopWhen: args.stopWhen } : {}),
       ...(args.prepareStep ? { prepareStep: args.prepareStep } : {}),
       providerOptions: buildProviderOptions(callCtx.provider, callCtx.modelName, args),
@@ -531,11 +563,14 @@ export async function streamViaGateway(
     }
     settled = true;
     try {
-      const [text, sdkUsage, providerMetadata, steps] = await Promise.all([
-        sdkResult.text,
-        sdkResult.totalUsage,
-        sdkResult.providerMetadata,
-        sdkResult.steps,
+      const [text, sdkUsage, providerMetadata, steps] = await Promise.race([
+        Promise.all([sdkResult.text, sdkResult.totalUsage, sdkResult.providerMetadata, sdkResult.steps]),
+        // The SDK never settles its totals when the stream breaks off, or while a
+        // provider or tool ignores an abort.
+        new Promise<never>((_resolve, reject) => {
+          void sdkResult.consumeStream({ onError: reject });
+          void abortTimedOut.then(() => reject(new Error("The model stream did not end after it was aborted.")));
+        }),
       ]);
       const usage = normalizeUsage(callCtx.provider, sdkUsage, providerMetadata);
       const costUsd = estimateCostUsd(callCtx.provider, callCtx.modelName, usage);
@@ -559,6 +594,8 @@ export async function streamViaGateway(
     } finally {
       // MUST run regardless of whether the promise chain
       // resolved or rejected. Most common semaphore bug.
+      hasSettled = true;
+      clearTimeout(abortTimer);
       await releaseConcurrencyBestEffort(ctx, callCtx);
     }
   };
@@ -590,13 +627,49 @@ export async function streamViaGateway(
   void finalSteps.catch(() => undefined);
 
   return {
-    fullStream: sdkResult.fullStream,
+    fullStream: readUntil(sdkResult.fullStream, abortTimedOut),
     finalText,
     finalUsage,
     finalCostUsd,
+    partialUsage: meter.usage,
     finalSteps,
-    abort: () => abortController.abort(),
+    abort: () => {
+      if (abortController.signal.aborted) {
+        return;
+      }
+      abortController.abort();
+      if (!hasSettled) {
+        abortTimer = setTimeout(notifyAbortTimedOut, ABORT_SETTLE_TIMEOUT_MS);
+      }
+    },
   };
+}
+
+/** Yields from `source` until it ends or `deadline` resolves, even while a read is pending. */
+async function* readUntil<T>(source: AsyncIterable<T>, deadline: Promise<void>): AsyncGenerator<T, void> {
+  const iterator = source[Symbol.asyncIterator]();
+  let expired = false;
+  let stopWaiting = () => {};
+  void deadline.then(() => {
+    expired = true;
+    stopWaiting();
+  });
+  try {
+    while (!expired) {
+      // Not `Promise.race`: it would add a handler to `deadline` for every part.
+      const next = await new Promise<IteratorResult<T> | undefined>((resolve, reject) => {
+        stopWaiting = () => resolve(undefined);
+        iterator.next().then(resolve, reject);
+      });
+      if (!next || next.done) {
+        return;
+      }
+      yield next.value;
+    }
+  } finally {
+    // Not awaited: a source that hangs may never confirm.
+    void iterator.return?.().catch(() => undefined);
+  }
 }
 
 function assertCatalogPick(callCtx: LlmCallContext): ModelCatalogEntry {
