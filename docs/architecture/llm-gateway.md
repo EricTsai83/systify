@@ -66,8 +66,8 @@ call while still letting the helpers issue mutations against rate-limit tables.
    the AI SDK v6 structural usage (`inputTokenDetails.noCacheTokens`,
    `inputTokenDetails.cacheReadTokens`, `inputTokenDetails.cacheWriteTokens`,
    `outputTokenDetails.reasoningTokens`) and produces a uniform `NormalizedUsage`
-   (`convex/lib/llmProvider.ts:57`). Cache + reasoning splits are non-overlapping so
-   pricing can charge each tier once.
+   (`convex/lib/llmProvider.ts:61`). The input segments do not overlap, and
+   `reasoningTokens` is a subset of `outputTokens`, so pricing charges each token once.
 6. **Cost compute.** `estimateCostUsd(provider, modelName, usage)` from
    `convex/lib/llmPricing.ts` returns USD or `undefined` (pricing miss → "cost unknown",
    not zero).

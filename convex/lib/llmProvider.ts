@@ -35,7 +35,8 @@ export type LlmProvider = Infer<typeof llmProviderValidator>;
  * persist usage onto messages / job rows.
  *
  *   - `inputTokens`        — prompt tokens (uncached portion).
- *   - `outputTokens`       — completion tokens (text + tool args).
+ *   - `outputTokens`       — every generated token: text, tool args AND
+ *      reasoning. This is the provider's billed output total.
  *   - `cachedInputTokens`  — prompt tokens served from the provider's
  *      cache. Already excluded from `inputTokens` so they are NOT
  *      double-counted. OpenAI surfaces this as
@@ -44,9 +45,12 @@ export type LlmProvider = Infer<typeof llmProviderValidator>;
  *   - `cacheWriteTokens`   — Anthropic-only: tokens written into the
  *      cache on this call (priced separately at a premium). Always
  *      `undefined` on OpenAI rows.
- *   - `reasoningTokens`    — extended-thinking / o-series reasoning
- *      tokens. Charged at the output rate but tracked separately so
- *      cost dashboards can attribute the reasoning portion of spend.
+ *   - `reasoningTokens`    — the reasoning portion OF `outputTokens`, a
+ *      subset and not an extra segment (unlike the cache fields, which
+ *      are excluded from `inputTokens`). Never add it to
+ *      `outputTokens`. OpenAI reports it. Anthropic also counts thinking
+ *      inside `output_tokens`, but `@ai-sdk/anthropic` does not map the
+ *      breakdown, so it is `undefined` on Anthropic rows.
  *
  * All fields are `undefined`-tolerant: a provider that does not emit
  * a field, or a stream that errors before usage settles, produces a

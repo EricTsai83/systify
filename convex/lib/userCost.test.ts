@@ -292,10 +292,11 @@ describe("getViewerUsageSummary", () => {
     expect(summary.totals.cachedInputTokens).toBe(100);
     expect(summary.totals.cacheWriteTokens).toBe(25);
     expect(summary.totals.reasoningTokens).toBe(50);
-    expect(summary.totals.totalTokens).toBe(4_425);
+    // `reasoningTokens` is already inside `outputTokens`, so the total skips it.
+    expect(summary.totals.totalTokens).toBe(4_375);
     expect(summary.byFeature.chat).toMatchObject({
       events: 1,
-      totalTokens: 1_650,
+      totalTokens: 1_600,
     });
     expect(summary.byFeature.systemDesign).toMatchObject({
       events: 1,

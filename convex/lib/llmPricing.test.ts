@@ -65,12 +65,34 @@ describe("estimateCostUsd", () => {
     ).toBeCloseTo(6.25);
   });
 
-  test("reasoningTokens default to the output rate when no explicit reasoning tier", () => {
-    // gpt-5.5 has no reasoningPerMillion → reasoning bills at output ($30/M)
-    // 100k reasoning @ $30/M = $3
+  test("reasoning tokens are part of outputTokens and are charged once", () => {
+    // A real GPT-5.4 Mini reply: 302 input, 152 output of which 80 reasoning.
+    // 302 @ $0.75/M + 152 @ $4.50/M = $0.0009105
     expect(
-      estimateCostUsd("openai", "gpt-5.5", { inputTokens: 0, outputTokens: 0, reasoningTokens: 100_000 }),
-    ).toBeCloseTo(3);
+      estimateCostUsd("openai", "gpt-5.4-mini", { inputTokens: 302, outputTokens: 152, reasoningTokens: 80 }),
+    ).toBeCloseTo(0.0009105, 10);
+  });
+
+  test("a dedicated reasoning rate replaces the output rate for the reasoning portion only", () => {
+    const pricing = { inputPerMillion: 1, outputPerMillion: 10, reasoningPerMillion: 4 };
+    // 0.6M text @ $10 + 0.4M reasoning @ $4 = $7.60
+    expect(TEST_INTERNALS.computeCostUsd(pricing, { outputTokens: 1_000_000, reasoningTokens: 400_000 })).toBeCloseTo(
+      7.6,
+    );
+    // A free reasoning tier is a real rate, not a missing one.
+    expect(
+      TEST_INTERNALS.computeCostUsd(
+        { ...pricing, reasoningPerMillion: 0 },
+        { outputTokens: 1_000_000, reasoningTokens: 400_000 },
+      ),
+    ).toBeCloseTo(6);
+  });
+
+  test("a reasoning count above the output total never bills more than the output total", () => {
+    const pricing = { inputPerMillion: 1, outputPerMillion: 10, reasoningPerMillion: 4 };
+    expect(TEST_INTERNALS.computeCostUsd(pricing, { outputTokens: 1_000_000, reasoningTokens: 2_000_000 })).toBeCloseTo(
+      4,
+    );
   });
 
   test("a (provider, model) pair from one provider cannot resolve through the other", () => {
