@@ -1,4 +1,4 @@
-import { DAY, HOUR, MINUTE, RateLimiter } from "@convex-dev/rate-limiter";
+import { DAY, HOUR, MINUTE, RateLimiter, calculateRateLimit } from "@convex-dev/rate-limiter";
 import { ConvexError, v } from "convex/values";
 import { components } from "../_generated/api";
 import { internalMutation, type MutationCtx, type QueryCtx } from "../_generated/server";
@@ -690,11 +690,9 @@ export async function assertSandboxDailyCostBudget(
  * even if it lands the bucket below zero (`reserve: true` allows the
  * overrun up to `maxReserved`).
  *
- * Logs a warning if the call still rejects (which would happen only if
- * the cost exceeded `capacity + maxReserved` — a full day's overspend
- * in a single reply). That's a billing-alarm signal, not a user-facing
- * block: we already spent the money; the cap mechanism just couldn't
- * record it.
+ * A charge too big for what is left is charged up to that limit, which still
+ * blocks further sends, and logs a warning. Passing it on whole would record
+ * nothing, or throw and roll back the settlement together with the reply.
  */
 async function consumeSandboxBucket(
   ctx: MutationCtx,
@@ -703,22 +701,20 @@ async function consumeSandboxBucket(
   cents: number,
 ): Promise<void> {
   const config = bucket === SANDBOX_USER_COST_BUCKET ? getSandboxUserCapConfig() : getSandboxRepositoryCapConfig();
-  const status = await rateLimiter.limit(ctx, bucket, {
-    key,
-    // The limiter throws, rather than denying, when one charge is larger than an
-    // untouched bucket can hold. That would roll back the settlement and lose
-    // the reply, so charge at most that much, which still blocks further sends.
-    count: Math.min(cents, config.capacity + config.maxReserved),
-    reserve: true,
-    config,
-  });
-  if (!status.ok) {
-    logWarn("rate_limit", "sandbox_daily_cap_settlement_dropped", {
+  // `getValue` returns the balance as last stored, so apply any window reset since.
+  const stored = await rateLimiter.getValue(ctx, bucket, { key, config });
+  const { value: balance } = calculateRateLimit(stored, config, Date.now());
+  const chargedCents = Math.max(0, Math.min(cents, balance + config.maxReserved));
+  if (chargedCents > 0) {
+    await rateLimiter.limit(ctx, bucket, { key, count: chargedCents, reserve: true, config });
+  }
+  if (chargedCents < cents) {
+    logWarn("rate_limit", "sandbox_daily_cap_settlement_truncated", {
       bucket,
       key,
       cents,
-      retryAfterMs: status.retryAfter,
-      hint: "Cost was incurred but exceeded capacity + maxReserved. The cap is intact for future sends; this single reply went over.",
+      chargedCents,
+      hint: "Cost was incurred but exceeded the remaining balance + maxReserved. The bucket is exhausted, so further sends are blocked until it resets.",
     });
   }
 }

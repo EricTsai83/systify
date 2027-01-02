@@ -14,7 +14,7 @@ import { z } from "zod";
 import { api, internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
 import { estimateCostUsd } from "../lib/llmPricing";
-import { peekSandboxDailyCostForUser } from "../lib/rateLimit";
+import { assertSandboxDailyCostBudget, consumeSandboxDailyCost } from "../lib/rateLimit";
 import { createRateLimitedTestConvex, type SystifyTestConvex } from "../../test/convex/harness";
 import { createReplyStreamController } from "./replyStreamController";
 
@@ -198,10 +198,20 @@ test("a reply stopped before the model answers costs nothing", async () => {
   expect(state.budget).toMatchObject({ spentUsd: 0, reservedUsd: 0 });
 });
 
-test("a stopped reply that cost more than the daily sandbox cap can absorb keeps its text", async () => {
+test.each([
+  { name: "an untouched bucket", alreadySpentCents: 0 },
+  { name: "a partly spent bucket", alreadySpentCents: 5 },
+  { name: "a fully overdrawn bucket", alreadySpentCents: 20 },
+])("a stopped reply that cost more than the daily sandbox cap can absorb keeps its text ($name)", async (scenario) => {
   process.env.SANDBOX_DAILY_CAP_PER_USER_USD = "0.10";
   const t = createRateLimitedTestConvex();
   const ids = await seedReply(t);
+  const charge = { ownerTokenIdentifier: OWNER, repositoryId: null };
+  await t.run(async (ctx) => await consumeSandboxDailyCost(ctx, { ...charge, cents: scenario.alreadySpentCents }));
+  await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
+    assistantMessageId: ids.assistantMessageId,
+    jobId: ids.jobId,
+  });
   await t.run(async (ctx) => await ctx.db.patch(ids.assistantMessageId, { groundSandbox: true }));
   await stop(t, ids.threadId);
 
@@ -217,8 +227,9 @@ test("a stopped reply that cost more than the daily sandbox cap can absorb keeps
   const state = await readSettlement(t, ids);
   expect(state.message).toMatchObject({ status: "cancelled", content: TEXT, estimatedCostUsd: 0.21 });
   expect(state.events).toHaveLength(1);
-  const budget = await t.run(async (ctx) => await peekSandboxDailyCostForUser(ctx, OWNER));
-  expect(budget.remainingCents).toBeLessThanOrEqual(0);
+  await expect(
+    t.run(async (ctx) => await assertSandboxDailyCostBudget(ctx, { ...charge, estimateCents: 1 })),
+  ).rejects.toThrow();
 });
 
 test.each([
