@@ -289,6 +289,11 @@ fail/cancel mutations persist whatever was returned, including partial cost
 (`convex/chat/streaming.ts`). The daily cap settles on
 partial cost too — better partial-pretty-good than none-at-all.
 
+**Stop before the model starts.** The whole reservation is released:
+`cancelInFlightReply` settles a job that is still queued, and the action settles
+one that is already running. A running job is never settled by the Stop mutation
+itself, because the model may already be spending.
+
 **Stale chat recovery.** Stale-recovery in `convex/chat/streaming.ts:626-645`
 deliberately does NOT settle cost. The action that stalled never reached the
 finalize / fail mutation, so the usage is unknown. Recording an arbitrary

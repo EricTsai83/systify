@@ -40,6 +40,7 @@ import { requireOwnedDoc } from "../lib/ownedDocs";
 import { cancelActiveJob } from "../lib/jobs";
 import { logInfo } from "../lib/observability";
 import { isLeaseActive } from "../lib/rateLimit";
+import { applyTerminalSettlement } from "./streaming";
 
 export const cancelInFlightReply = mutation({
   args: {
@@ -133,6 +134,20 @@ export const cancelInFlightReply = mutation({
     });
     if (!cancelledJob) {
       return { cancelled: false as const };
+    }
+
+    // A queued reply has no action to settle it: `markAssistantReplyRunning`
+    // only starts a job that is still queued, so the model can no longer be
+    // called. Release the budget reservation and the stream here. Once the job
+    // is running the model may already be spending, so only the action, which
+    // knows the usage, may settle it.
+    if (activeJob.status === "queued" && assistantMessage) {
+      await applyTerminalSettlement(ctx, {
+        kind: "cancelled",
+        assistantMessageId: assistantMessage._id,
+        jobId: activeJob._id,
+        reason: "Cancelled by user.",
+      });
     }
 
     logInfo("chat", "cancel_in_flight_reply", {

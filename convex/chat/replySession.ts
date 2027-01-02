@@ -273,10 +273,10 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
       return true;
     }
     if (status.cancelled) {
-      // `cancelInFlightReply` already flipped the message and job rows.
-      // During live-source preparation we have no streamed content to
-      // preserve, so the action should simply stop before any LLM call.
-      emitSessionExit("cancelled");
+      // `cancelInFlightReply` only flipped the message and job rows. No LLM
+      // call was made yet, so settling without usage releases the whole budget
+      // reservation and deletes the stream.
+      await markCancelled({});
       return true;
     }
     return false;
