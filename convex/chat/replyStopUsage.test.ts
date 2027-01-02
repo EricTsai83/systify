@@ -9,7 +9,7 @@
 import { tool, type ToolSet } from "ai";
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
 import { getFunctionName, type FunctionReference } from "convex/server";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { api, internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
@@ -312,4 +312,147 @@ test.each([
     estimateCostUsd("openai", "gpt-5.5", { inputTokens, outputTokens, cachedInputTokens: 600 })!,
     10,
   );
+});
+
+/** One finished tool step: text, a call to `read`, and the usage the provider reported. */
+const toolStepParts: StreamPart[] = [
+  ...textParts("Reading the file. "),
+  { type: "text-end", id: "1" },
+  { type: "tool-call", toolCallId: "call", toolName: "read", input: "{}" },
+  {
+    type: "finish",
+    finishReason: { unified: "tool-calls", raw: undefined },
+    usage: {
+      inputTokens: { total: 1_000, noCache: 400, cacheRead: 600, cacheWrite: undefined },
+      outputTokens: { total: 90, text: 20, reasoning: 70 },
+    },
+  },
+];
+
+/** A running reply read by a real controller, counting concurrency slot releases. */
+async function startController(t: SystifyTestConvex, execute: () => Promise<string>) {
+  const ids = await seedReply(t);
+  await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
+    assistantMessageId: ids.assistantMessageId,
+    jobId: ids.jobId,
+  });
+  let slotReleases = 0;
+  const ctx = {
+    runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => t.query(ref, args),
+    runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
+      if (getFunctionName(ref) === "lib/rateLimit:releaseLlmConcurrency") {
+        slotReleases += 1;
+      }
+      return await t.mutation(ref, args);
+    },
+  } as unknown as ActionCtx;
+  const controller = createReplyStreamController(ctx, ids);
+  const consume = () =>
+    controller.consume({
+      threadId: ids.threadId,
+      groundingAudit: { ownerTokenIdentifier: OWNER },
+      modelChoice: { provider: "openai", modelName: "gpt-5.5", reasoningEffort: undefined, capability: "sandbox" },
+      systemPrompt: "System prompt",
+      userPromptText: "User prompt",
+      sandboxTools: { read: tool({ inputSchema: z.object({}), execute }) },
+    });
+  return { ids, controller, consume, slotReleases: () => slotReleases };
+}
+
+describe("when the provider or a tool never answers", () => {
+  const never = () => new Promise<never>(() => {});
+  /** Long enough for any time limit, were one to apply without Stop. */
+  const LONG_WAIT_MS = 10 * 60_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test.each([
+    { name: "the provider ignores the abort mid-answer", hangs: "stream" },
+    { name: "the provider never starts answering", hangs: "request" },
+    { name: "a tool never returns", hangs: "tool" },
+  ])("Stop settles within seconds with what is known, when $name", async ({ hangs }) => {
+    const t = createRateLimitedTestConvex();
+    mocks.model = new MockLanguageModelV3({
+      doStream: async () => {
+        if (hangs === "request") {
+          return await never();
+        }
+        const parts = hangs === "tool" ? toolStepParts : textParts(TEXT);
+        return {
+          stream: new ReadableStream<StreamPart>({
+            start(controller) {
+              parts.forEach((part) => controller.enqueue(part));
+              if (hangs === "tool") {
+                controller.close();
+              }
+            },
+          }),
+        };
+      },
+    });
+    const { ids, controller, consume, slotReleases } = await startController(t, never);
+    controller.startCancellationPolling();
+    const settled = vi.fn();
+    const outcomePromise = consume();
+    void outcomePromise.then(settled);
+
+    await vi.advanceTimersByTimeAsync(LONG_WAIT_MS);
+    expect(settled).not.toHaveBeenCalled();
+    expect(slotReleases()).toBe(0);
+
+    await stop(t, ids.threadId);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).toHaveBeenCalledTimes(1);
+
+    const outcome = await outcomePromise;
+    const text = { stream: TEXT, tool: "Reading the file. ", request: "" }[hangs] ?? "";
+    const saved = await t.run(async (ctx) => (await ctx.db.query("messageStreamChunks").take(5)).map((c) => c.text));
+    expect(outcome.kind).toBe("cancelled");
+    expect(saved.join("") + controller.getBufferedText()).toBe(text);
+    expect(outcome.usage).toMatchObject(
+      hangs === "request"
+        ? {}
+        : { inputTokens: utf8Tokens("System promptUser prompt"), outputTokens: utf8Tokens(text) },
+    );
+    expect(outcome.usage.costUsd === undefined).toBe(hangs === "request");
+
+    controller.stopCancellationPolling();
+    await vi.advanceTimersByTimeAsync(LONG_WAIT_MS);
+    expect(slotReleases()).toBe(1);
+  });
+
+  test("a slow reply that is not stopped still finishes normally", async () => {
+    const t = createRateLimitedTestConvex();
+    mocks.model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream<StreamPart>({
+          start(controller) {
+            textParts("Slow ").forEach((part) => controller.enqueue(part));
+            setTimeout(() => {
+              controller.enqueue({ type: "text-delta", id: "1", delta: "answer." });
+              controller.enqueue({ type: "text-end", id: "1" });
+              controller.enqueue(toolStepParts.at(-1) as StreamPart);
+              controller.close();
+            }, LONG_WAIT_MS);
+          },
+        }),
+      }),
+    });
+    const { controller, consume, slotReleases } = await startController(t, never);
+    controller.startCancellationPolling();
+    const outcomePromise = consume();
+    await vi.advanceTimersByTimeAsync(LONG_WAIT_MS + 1_000);
+    controller.stopCancellationPolling();
+    expect(await outcomePromise).toMatchObject({
+      kind: "completed",
+      finalDelta: "Slow answer.",
+      usage: { inputTokens: 400, outputTokens: 90 },
+    });
+    expect(slotReleases()).toBe(1);
+  });
 });

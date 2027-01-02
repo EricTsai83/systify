@@ -122,6 +122,8 @@ interface ConsumeReplyStreamArgs {
   sandboxTools?: ToolSet;
 }
 
+type ToolCallMap = Map<string, { toolName: string; inputSummary: string; startedAt: number }>;
+
 /**
  * Build the high-cardinality `details` payload shared by both
  * `sandbox_tool_invoked` emit sites.
@@ -239,11 +241,12 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   };
 
   /**
-   * Usage of a stopped reply. An abort drops the SDK's totals, so finished steps
-   * are summed from what the provider reported, and the step that was cut off is
-   * estimated from its prompt and received text, with the whole prompt priced as
-   * uncached. Hidden reasoning, tool calls and tool results of that step are not
-   * counted, so this can be lower than the real cost.
+   * Usage of a reply that was stopped, or whose job was deleted. An abort drops
+   * the SDK's totals, so finished steps are summed from what the provider
+   * reported, and the step that was cut off is estimated from its prompt and
+   * received text, with the whole prompt priced as uncached. Hidden reasoning,
+   * tool calls and tool results of that step are not counted, so this can be
+   * lower than the real cost.
    */
   const estimateStoppedUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
     // Stopped before the provider started responding: nothing was spent.
@@ -269,7 +272,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     // After an abort the totals either reject or, once a step has finished,
     // resolve with every field undefined.
     const isReported = reported.inputTokens !== undefined || reported.outputTokens !== undefined;
-    return isReported || !wasCancelled ? reported : estimateStoppedUsage(args);
+    const isStopped = wasCancelled || generationAborted;
+    return isReported || !isStopped ? reported : estimateStoppedUsage(args);
   };
 
   const readGatewayUsage = async (
@@ -439,218 +443,233 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     if (!stream) {
       return;
     }
-    const toolCallMap = new Map<string, { toolName: string; inputSummary: string; startedAt: number }>();
+    const toolCallMap: ToolCallMap = new Map();
+
+    let failure: { error: unknown } | undefined;
 
     for await (const part of stream.fullStream) {
       trackModelUsage(part);
-      if (generationAborted) {
-        break;
-      }
-      if (wasCancelled) {
-        // The SDK reads ahead while we write, so drain what it already received
-        // for its usage. The stream was aborted, so it ends here.
+      if (wasCancelled || generationAborted || failure) {
+        // Nothing more to show, but the rest still says what the reply cost: the
+        // SDK reads ahead while we write, and after a failed write the model keeps
+        // going until it finishes or is aborted.
         continue;
       }
-      switch (part.type) {
-        case "text-delta": {
-          // Buffer before any await, so a failing write cannot lose this text.
-          pendingDelta += part.text;
-          if (!firstContentMarked && part.text.length > 0) {
-            firstContentMarked = true;
-            await ctx.runMutation(internal.chat.streaming.markAssistantFirstContentAt, {
-              assistantMessageId: controllerArgs.assistantMessageId,
-              jobId: controllerArgs.jobId,
-              occurredAt: Date.now(),
-            });
-          }
-          await flushTextIfNeeded();
-          break;
-        }
-        case "tool-call": {
-          const occurredAt = Date.now();
-          const inputJson = JSON.stringify(part.input ?? {});
-          const { redacted: inputSummary } = redact(inputJson);
-
-          toolCallMap.set(part.toolCallId, {
-            toolName: part.toolName,
-            inputSummary,
-            startedAt: occurredAt,
-          });
-          telemetry.toolInvocations += 1;
-
-          await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolCallId: part.toolCallId,
-            type: "start",
-            toolName: part.toolName,
-            inputSummary,
-            occurredAt,
-          });
-
-          logInfo("chat", "sandbox_tool_call", {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolName: part.toolName,
-            toolCallId: part.toolCallId,
-          });
-          break;
-        }
-        case "tool-result": {
-          const occurredAt = Date.now();
-          const toolCall = toolCallMap.get(part.toolCallId);
-          const resultJson = JSON.stringify(part.output ?? {});
-          const { redacted: outputSummary } = redact(resultJson);
-
-          await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolCallId: part.toolCallId,
-            type: "end",
-            toolName: toolCall?.toolName ?? part.toolName,
-            inputSummary: toolCall?.inputSummary ?? "",
-            outputSummary,
-            occurredAt,
-          });
-
-          const auditMetadata = extractAuditMetadataFromToolOutput(part.output);
-          const toolDurationMs = toolCall ? Math.max(0, occurredAt - toolCall.startedAt) : 0;
-          const isOk = auditMetadata.errorCode === undefined;
-          if (!isOk) {
-            telemetry.toolErrors += 1;
-          }
-          emitMetric("sandbox_tool_invoked", {
-            value: toolDurationMs,
-            tags: {
-              tool: toolCall?.toolName ?? part.toolName,
-              ok: isOk,
-              error_code: auditMetadata.errorCode,
-            },
-            details: buildToolMetricDetails(controllerArgs.assistantMessageId, controllerArgs.jobId, part.toolCallId),
-          });
-
-          if (args.groundingAudit.sandboxTooling) {
-            await tryRecordSandboxToolCallLogEntry(ctx, {
-              ownerTokenIdentifier: args.groundingAudit.ownerTokenIdentifier,
-              threadId: args.threadId,
-              messageId: controllerArgs.assistantMessageId,
-              sandboxId: args.groundingAudit.sandboxTooling.sandboxId,
-              toolName: toolCall?.toolName ?? part.toolName,
-              inputJson: toolCall?.inputSummary ?? "{}",
-              outputBytes: countUtf8Bytes(resultJson),
-              durationMs: toolDurationMs,
-              errorCode: auditMetadata.errorCode,
-              redactedFields: auditMetadata.redactedFields,
-            });
-          }
-
-          logInfo("chat", "sandbox_tool_result", {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolName: part.toolName,
-            toolCallId: part.toolCallId,
-          });
-          break;
-        }
-        case "tool-error": {
-          const occurredAt = Date.now();
-          const toolCall = toolCallMap.get(part.toolCallId);
-          const errorMessage = part.error instanceof Error ? part.error.message : String(part.error);
-          const redactedError = redact(`Error: ${errorMessage}`).redacted;
-
-          await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolCallId: part.toolCallId,
-            type: "end",
-            toolName: toolCall?.toolName ?? part.toolName,
-            inputSummary: toolCall?.inputSummary ?? "",
-            outputSummary: redactedError,
-            errorCode: "tool_error",
-            occurredAt,
-          });
-
-          telemetry.toolErrors += 1;
-          const toolErrorDurationMs = toolCall ? Math.max(0, occurredAt - toolCall.startedAt) : 0;
-          emitMetric("sandbox_tool_invoked", {
-            value: toolErrorDurationMs,
-            tags: {
-              tool: toolCall?.toolName ?? part.toolName,
-              ok: false,
-              error_code: "tool_error",
-            },
-            details: buildToolMetricDetails(controllerArgs.assistantMessageId, controllerArgs.jobId, part.toolCallId),
-          });
-
-          if (args.groundingAudit.sandboxTooling) {
-            await tryRecordSandboxToolCallLogEntry(ctx, {
-              ownerTokenIdentifier: args.groundingAudit.ownerTokenIdentifier,
-              threadId: args.threadId,
-              messageId: controllerArgs.assistantMessageId,
-              sandboxId: args.groundingAudit.sandboxTooling.sandboxId,
-              toolName: toolCall?.toolName ?? part.toolName,
-              inputJson: toolCall?.inputSummary ?? "{}",
-              outputBytes: 0,
-              durationMs: toolErrorDurationMs,
-              errorCode: "tool_error",
-              redactedFields: [],
-            });
-          }
-
-          logWarn("chat", "sandbox_tool_error", {
-            assistantMessageId: controllerArgs.assistantMessageId,
-            jobId: controllerArgs.jobId,
-            toolName: part.toolName,
-            toolCallId: part.toolCallId,
-            error: redactedError,
-          });
-          break;
-        }
-        case "reasoning-start": {
-          try {
-            await ctx.runMutation(internal.chat.streaming.markReasoningStarted, {
-              assistantMessageId: controllerArgs.assistantMessageId,
-              jobId: controllerArgs.jobId,
-              occurredAt: Date.now(),
-            });
-          } catch (err) {
-            logWarn("chat", "reasoning_start_failed", {
-              assistantMessageId: controllerArgs.assistantMessageId,
-              jobId: controllerArgs.jobId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-          break;
-        }
-        case "reasoning-delta": {
-          pendingReasoningDelta += part.text;
-          await flushReasoningIfNeeded();
-          break;
-        }
-        case "reasoning-end": {
-          await flushReasoningIfNeeded({ force: true });
-          try {
-            await ctx.runMutation(internal.chat.streaming.markReasoningEnded, {
-              assistantMessageId: controllerArgs.assistantMessageId,
-              jobId: controllerArgs.jobId,
-              occurredAt: Date.now(),
-            });
-          } catch (err) {
-            logWarn("chat", "reasoning_end_failed", {
-              assistantMessageId: controllerArgs.assistantMessageId,
-              jobId: controllerArgs.jobId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-          break;
-        }
-        case "error": {
-          const message = part.error instanceof Error ? part.error.message : `Stream error: ${String(part.error)}`;
-          throw new Error(message);
-        }
-        default:
-          break;
+      try {
+        await handleStreamPart(part, args, toolCallMap);
+      } catch (error) {
+        failure = { error };
       }
+    }
+    if (failure) {
+      throw failure.error;
+    }
+  };
+
+  const handleStreamPart = async (
+    part: TextStreamPart<ToolSet>,
+    args: ConsumeReplyStreamArgs,
+    toolCallMap: ToolCallMap,
+  ): Promise<void> => {
+    switch (part.type) {
+      case "text-delta": {
+        // Buffer before any await, so a failing write cannot lose this text.
+        pendingDelta += part.text;
+        if (!firstContentMarked && part.text.length > 0) {
+          firstContentMarked = true;
+          await ctx.runMutation(internal.chat.streaming.markAssistantFirstContentAt, {
+            assistantMessageId: controllerArgs.assistantMessageId,
+            jobId: controllerArgs.jobId,
+            occurredAt: Date.now(),
+          });
+        }
+        await flushTextIfNeeded();
+        break;
+      }
+      case "tool-call": {
+        const occurredAt = Date.now();
+        const inputJson = JSON.stringify(part.input ?? {});
+        const { redacted: inputSummary } = redact(inputJson);
+
+        toolCallMap.set(part.toolCallId, {
+          toolName: part.toolName,
+          inputSummary,
+          startedAt: occurredAt,
+        });
+        telemetry.toolInvocations += 1;
+
+        await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolCallId: part.toolCallId,
+          type: "start",
+          toolName: part.toolName,
+          inputSummary,
+          occurredAt,
+        });
+
+        logInfo("chat", "sandbox_tool_call", {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+        });
+        break;
+      }
+      case "tool-result": {
+        const occurredAt = Date.now();
+        const toolCall = toolCallMap.get(part.toolCallId);
+        const resultJson = JSON.stringify(part.output ?? {});
+        const { redacted: outputSummary } = redact(resultJson);
+
+        await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolCallId: part.toolCallId,
+          type: "end",
+          toolName: toolCall?.toolName ?? part.toolName,
+          inputSummary: toolCall?.inputSummary ?? "",
+          outputSummary,
+          occurredAt,
+        });
+
+        const auditMetadata = extractAuditMetadataFromToolOutput(part.output);
+        const toolDurationMs = toolCall ? Math.max(0, occurredAt - toolCall.startedAt) : 0;
+        const isOk = auditMetadata.errorCode === undefined;
+        if (!isOk) {
+          telemetry.toolErrors += 1;
+        }
+        emitMetric("sandbox_tool_invoked", {
+          value: toolDurationMs,
+          tags: {
+            tool: toolCall?.toolName ?? part.toolName,
+            ok: isOk,
+            error_code: auditMetadata.errorCode,
+          },
+          details: buildToolMetricDetails(controllerArgs.assistantMessageId, controllerArgs.jobId, part.toolCallId),
+        });
+
+        if (args.groundingAudit.sandboxTooling) {
+          await tryRecordSandboxToolCallLogEntry(ctx, {
+            ownerTokenIdentifier: args.groundingAudit.ownerTokenIdentifier,
+            threadId: args.threadId,
+            messageId: controllerArgs.assistantMessageId,
+            sandboxId: args.groundingAudit.sandboxTooling.sandboxId,
+            toolName: toolCall?.toolName ?? part.toolName,
+            inputJson: toolCall?.inputSummary ?? "{}",
+            outputBytes: countUtf8Bytes(resultJson),
+            durationMs: toolDurationMs,
+            errorCode: auditMetadata.errorCode,
+            redactedFields: auditMetadata.redactedFields,
+          });
+        }
+
+        logInfo("chat", "sandbox_tool_result", {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+        });
+        break;
+      }
+      case "tool-error": {
+        const occurredAt = Date.now();
+        const toolCall = toolCallMap.get(part.toolCallId);
+        const errorMessage = part.error instanceof Error ? part.error.message : String(part.error);
+        const redactedError = redact(`Error: ${errorMessage}`).redacted;
+
+        await ctx.runMutation(internal.chat.streaming.appendAssistantToolCallEvent, {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolCallId: part.toolCallId,
+          type: "end",
+          toolName: toolCall?.toolName ?? part.toolName,
+          inputSummary: toolCall?.inputSummary ?? "",
+          outputSummary: redactedError,
+          errorCode: "tool_error",
+          occurredAt,
+        });
+
+        telemetry.toolErrors += 1;
+        const toolErrorDurationMs = toolCall ? Math.max(0, occurredAt - toolCall.startedAt) : 0;
+        emitMetric("sandbox_tool_invoked", {
+          value: toolErrorDurationMs,
+          tags: {
+            tool: toolCall?.toolName ?? part.toolName,
+            ok: false,
+            error_code: "tool_error",
+          },
+          details: buildToolMetricDetails(controllerArgs.assistantMessageId, controllerArgs.jobId, part.toolCallId),
+        });
+
+        if (args.groundingAudit.sandboxTooling) {
+          await tryRecordSandboxToolCallLogEntry(ctx, {
+            ownerTokenIdentifier: args.groundingAudit.ownerTokenIdentifier,
+            threadId: args.threadId,
+            messageId: controllerArgs.assistantMessageId,
+            sandboxId: args.groundingAudit.sandboxTooling.sandboxId,
+            toolName: toolCall?.toolName ?? part.toolName,
+            inputJson: toolCall?.inputSummary ?? "{}",
+            outputBytes: 0,
+            durationMs: toolErrorDurationMs,
+            errorCode: "tool_error",
+            redactedFields: [],
+          });
+        }
+
+        logWarn("chat", "sandbox_tool_error", {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+          error: redactedError,
+        });
+        break;
+      }
+      case "reasoning-start": {
+        try {
+          await ctx.runMutation(internal.chat.streaming.markReasoningStarted, {
+            assistantMessageId: controllerArgs.assistantMessageId,
+            jobId: controllerArgs.jobId,
+            occurredAt: Date.now(),
+          });
+        } catch (err) {
+          logWarn("chat", "reasoning_start_failed", {
+            assistantMessageId: controllerArgs.assistantMessageId,
+            jobId: controllerArgs.jobId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        break;
+      }
+      case "reasoning-delta": {
+        pendingReasoningDelta += part.text;
+        await flushReasoningIfNeeded();
+        break;
+      }
+      case "reasoning-end": {
+        await flushReasoningIfNeeded({ force: true });
+        try {
+          await ctx.runMutation(internal.chat.streaming.markReasoningEnded, {
+            assistantMessageId: controllerArgs.assistantMessageId,
+            jobId: controllerArgs.jobId,
+            occurredAt: Date.now(),
+          });
+        } catch (err) {
+          logWarn("chat", "reasoning_end_failed", {
+            assistantMessageId: controllerArgs.assistantMessageId,
+            jobId: controllerArgs.jobId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        break;
+      }
+      case "error": {
+        const message = part.error instanceof Error ? part.error.message : `Stream error: ${String(part.error)}`;
+        throw new Error(message);
+      }
+      default:
+        break;
     }
   };
 

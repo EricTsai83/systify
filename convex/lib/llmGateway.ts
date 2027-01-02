@@ -166,7 +166,10 @@ export interface LlmGenerateObjectResult<TObject> {
  * also waiting for the slot release.
  */
 export interface LlmStreamResult {
-  /** Delta stream — mirrors `StreamTextResult.fullStream`. */
+  /**
+   * Delta stream — mirrors `StreamTextResult.fullStream`, but ends at most
+   * {@link ABORT_SETTLE_TIMEOUT_MS} after `abort()`.
+   */
   fullStream: AsyncIterable<TextStreamPart<ToolSet>>;
   /** Settles with the concatenated assistant text. */
   finalText: Promise<string>;
@@ -176,9 +179,20 @@ export interface LlmStreamResult {
   finalCostUsd: Promise<number | undefined>;
   /** Settles with the step trace. */
   finalSteps: Promise<StepResult<ToolSet>[]>;
-  /** Caller-invokable cancellation. Idempotent. */
+  /**
+   * Caller-invokable cancellation. Idempotent. Anything still unsettled
+   * {@link ABORT_SETTLE_TIMEOUT_MS} later is given up on: `fullStream` ends, the
+   * `final*` promises reject and the concurrency slot is released.
+   */
   abort: () => void;
 }
+
+/**
+ * How long an aborted stream may take to wind down. The SDK reports an abort
+ * only after its pending read returns, so a provider that ignores the abort or a
+ * tool that never returns would otherwise hold the caller and the slot forever.
+ */
+const ABORT_SETTLE_TIMEOUT_MS = 5_000;
 
 /**
  * Discriminated rate-limit error. Thrown by the gateway before any
@@ -487,6 +501,10 @@ export async function streamViaGateway(
   await acquireConcurrencyOrThrow(ctx, callCtx);
 
   const abortController = new AbortController();
+  let giveUp = () => {};
+  const abortTimedOut = new Promise<void>((resolve) => {
+    giveUp = resolve;
+  });
   // streamText is synchronous — returns the StreamTextResult
   // immediately; the stream itself is consumed via the
   // AsyncIterable on `.fullStream`. We need NOT use `withLlmRetry`
@@ -531,11 +549,11 @@ export async function streamViaGateway(
     }
     settled = true;
     try {
-      const [text, sdkUsage, providerMetadata, steps] = await Promise.all([
-        sdkResult.text,
-        sdkResult.totalUsage,
-        sdkResult.providerMetadata,
-        sdkResult.steps,
+      const [text, sdkUsage, providerMetadata, steps] = await Promise.race([
+        Promise.all([sdkResult.text, sdkResult.totalUsage, sdkResult.providerMetadata, sdkResult.steps]),
+        abortTimedOut.then(() => {
+          throw new Error("The model stream did not end after it was aborted.");
+        }),
       ]);
       const usage = normalizeUsage(callCtx.provider, sdkUsage, providerMetadata);
       const costUsd = estimateCostUsd(callCtx.provider, callCtx.modelName, usage);
@@ -590,13 +608,46 @@ export async function streamViaGateway(
   void finalSteps.catch(() => undefined);
 
   return {
-    fullStream: sdkResult.fullStream,
+    fullStream: readUntil(sdkResult.fullStream, abortTimedOut),
     finalText,
     finalUsage,
     finalCostUsd,
     finalSteps,
-    abort: () => abortController.abort(),
+    abort: () => {
+      if (abortController.signal.aborted) {
+        return;
+      }
+      abortController.abort();
+      setTimeout(giveUp, ABORT_SETTLE_TIMEOUT_MS);
+    },
   };
+}
+
+/** Yields from `source` until it ends or `deadline` resolves, even while a read is pending. */
+async function* readUntil<T>(source: AsyncIterable<T>, deadline: Promise<void>): AsyncGenerator<T, void> {
+  const iterator = source[Symbol.asyncIterator]();
+  let expired = false;
+  let stopWaiting = () => {};
+  void deadline.then(() => {
+    expired = true;
+    stopWaiting();
+  });
+  try {
+    while (!expired) {
+      // Not `Promise.race`: it would add a handler to `deadline` for every part.
+      const next = await new Promise<IteratorResult<T> | undefined>((resolve, reject) => {
+        stopWaiting = () => resolve(undefined);
+        iterator.next().then(resolve, reject);
+      });
+      if (!next || next.done) {
+        return;
+      }
+      yield next.value;
+    }
+  } finally {
+    // Not awaited: a source that hangs may never confirm.
+    void iterator.return?.().catch(() => undefined);
+  }
 }
 
 function assertCatalogPick(callCtx: LlmCallContext): ModelCatalogEntry {

@@ -1,5 +1,6 @@
 import { v, type Infer } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
+import { internal } from "../_generated/api";
 import { type MutationCtx, internalMutation, internalQuery, query } from "../_generated/server";
 import { artifactKindValidator } from "../schema";
 import { loadOwnedDoc } from "../lib/ownedDocs";
@@ -43,6 +44,13 @@ import {
 } from "./toolCallEventStore";
 import { recordThreadActivityInHistory } from "./historyState";
 import { loadActiveOwnedThread } from "./threadAccess";
+
+/**
+ * When to check on a reply whose action may have died without settling: after the
+ * 25 minutes Convex lets a Node action run, and after the last lease it could
+ * have renewed.
+ */
+const ABANDONED_REPLY_CHECK_DELAY_MS = 26 * 60_000 + CHAT_JOB_LEASE_MS;
 
 const STALE_CHAT_JOB_ERROR_MESSAGE =
   "This reply stopped before it could finish. Try sending your message again. If it keeps happening, choose another model or check the provider configuration.";
@@ -121,7 +129,7 @@ async function settleChatReplyUsage(
     occurredAtMs: number;
     usage: TerminalUsage | undefined;
   },
-): Promise<void> {
+): Promise<{ recorded: boolean }> {
   const { ownerTokenIdentifier, groundSandbox: isSandboxReply } = args.payer;
   const repositoryId = isSandboxReply ? args.payer.repositoryId : null;
 
@@ -141,17 +149,44 @@ async function settleChatReplyUsage(
     },
   });
 
-  if (!isSandboxReply || settlement.settledCents === null) {
-    return;
+  if (isSandboxReply && settlement.settledCents !== null) {
+    logInfo("chat", "sandbox_cost_settled", {
+      jobId: args.jobId,
+      assistantMessageId: args.assistantMessageId,
+      ownerTokenIdentifier,
+      repositoryId,
+      cents: settlement.settledCents,
+    });
   }
+  return { recorded: settlement.recorded };
+}
 
-  logInfo("chat", "sandbox_cost_settled", {
+/** {@link settleChatReplyUsage} for a reply whose message still names the payer. */
+async function settleMessageUsage(
+  ctx: MutationCtx,
+  args: { jobId: Id<"jobs">; message: Doc<"messages">; occurredAtMs: number; usage: TerminalUsage | undefined },
+): Promise<{ recorded: boolean }> {
+  const { message, usage } = args;
+  const groundSandbox = message.groundSandbox === true;
+  const thread = groundSandbox ? await ctx.db.get(message.threadId) : null;
+  const settlement = await settleChatReplyUsage(ctx, {
     jobId: args.jobId,
-    assistantMessageId: args.assistantMessageId,
-    ownerTokenIdentifier,
-    repositoryId,
-    cents: settlement.settledCents,
+    assistantMessageId: message._id,
+    payer: {
+      ownerTokenIdentifier: message.ownerTokenIdentifier,
+      groundSandbox,
+      repositoryId: thread?.repositoryId ?? null,
+    },
+    occurredAtMs: args.occurredAtMs,
+    usage,
   });
+  // Nothing new was recorded for a repeated settlement, so it must not add to the
+  // session's spend again.
+  await recordSandboxSessionActivityForReply(ctx, {
+    assistantMessage: message,
+    costUsd: settlement.recorded ? usage?.costUsd : undefined,
+  });
+  return settlement;
 }
 
 async function recordSandboxSessionActivityForReply(
@@ -423,7 +458,8 @@ function resolveTerminalOutcome(job: Doc<"jobs"> | null, outcome: TerminalOutcom
  * What {@link applyTerminalSettlement} did:
  *
  *   - `applied`  — the terminal transition took effect.
- *   - `skipped`  — the job was already in an incompatible terminal state.
+ *   - `skipped`  — the job was already in an incompatible terminal state. Usage
+ *                  that nobody recorded yet is still settled.
  *   - `orphaned` — the message or job was deleted, so the usage is NOT settled.
  *                  The action must follow up with `settleOrphanedReplyUsage`.
  */
@@ -447,7 +483,9 @@ type TerminalSettlementResult = "applied" | "skipped" | "orphaned";
  *   1. **Idempotency vs already-terminal jobs.** A late `finalize` after
  *      the same job already failed must leave the failed state intact:
  *      the per-kind job transition returns null → the helper returns
- *      `skipped` before patching the message. The exception is a job the
+ *      `skipped` before patching the message. Its usage is still settled,
+ *      because stale recovery can fail a job whose action is alive and only
+ *      reports what it spent later. The exception is a job the
  *      user cancelled moments earlier, which is settled as `cancelled`
  *      (see {@link resolveTerminalOutcome}). The `cancelled` path further
  *      distinguishes "job is in a different terminal state" (return
@@ -521,6 +559,25 @@ export async function applyTerminalSettlement(
       })
     : undefined;
 
+  // The job ended before the action reported: keep its status and text, and only
+  // record what the reply cost. A no-op when that usage is already recorded.
+  const settleLateReport = async (usage: TerminalUsage | undefined): Promise<TerminalSettlementResult> => {
+    if (!message) {
+      return "orphaned";
+    }
+    const { recorded } = await settleMessageUsage(ctx, { jobId: outcome.jobId, message, occurredAtMs: now, usage });
+    if (recorded) {
+      await ctx.db.patch(message._id, {
+        estimatedInputTokens: usage?.inputTokens,
+        estimatedOutputTokens: usage?.outputTokens,
+        estimatedCachedInputTokens: usage?.cachedInputTokens,
+        estimatedReasoningTokens: usage?.reasoningTokens,
+        estimatedCostUsd: usage?.costUsd,
+      });
+    }
+    return "skipped";
+  };
+
   try {
     switch (outcome.kind) {
       case "completed": {
@@ -549,7 +606,7 @@ export async function applyTerminalSettlement(
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!completedJob) {
-          return job ? "skipped" : "orphaned";
+          return job ? await settleLateReport(outcome.usage) : "orphaned";
         }
         const finalContent = `${streamSnapshot?.content ?? message.content}${outcome.finalDelta}`;
         // Citation lint runs against the finalized content *before* the
@@ -608,7 +665,7 @@ export async function applyTerminalSettlement(
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!failedJob) {
-          return job && message ? "skipped" : "orphaned";
+          return job ? await settleLateReport(outcome.usage) : "orphaned";
         }
         if (message) {
           const streamedContent = joinStreamedText(streamSnapshot?.content ?? message.content, outcome);
@@ -668,7 +725,7 @@ export async function applyTerminalSettlement(
             // Job exists in a different terminal state (completed /
             // failed). Leave it alone — re-patching the message would
             // overwrite that path's bubble copy.
-            return "skipped";
+            return await settleLateReport(outcome.usage);
           }
           logWarn("chat", "cancel_job_missing", {
             assistantMessageId: outcome.assistantMessageId,
@@ -730,21 +787,16 @@ export async function applyTerminalSettlement(
             timeToFirstTokenMs,
           });
         }
-        // Stale-recovery deliberately does NOT settle cost against the
-        // daily cap. The action that stalled never reached the
-        // finalize / fail mutation, so we have no reliable usage data
-        // — recording an arbitrary fixed cost would either double-
-        // count (if the action actually completed and the settlement
-        // landed before the crash) or under-count (if it stalled mid-
-        // stream after burning many tokens). Logged so ops can
-        // correlate billing reconciliation findings with stale-recovery
-        // events.
+        // Stale-recovery deliberately does NOT charge anything: the action
+        // has not reported its usage, and a fixed amount would be a guess.
+        // Logged so ops can correlate billing reconciliation findings with
+        // stale-recovery events.
         if (message && message.groundSandbox === true) {
           logWarn("chat", "sandbox_cost_settlement_skipped_on_stale_recovery", {
             jobId: outcome.jobId,
             assistantMessageId: message._id,
             ownerTokenIdentifier: message.ownerTokenIdentifier,
-            hint: "Action never reported usage; daily cap not charged for this stalled reply.",
+            hint: "Action has not reported usage; it is charged only if the action still does.",
           });
         }
         const failedJob = await failStaleActiveJob(ctx, {
@@ -756,6 +808,12 @@ export async function applyTerminalSettlement(
         if (!failedJob) {
           return "skipped";
         }
+        // A queued reply never starts after this, so its reservation is simply
+        // returned. A running one may still have a live action; if that reports
+        // usage later, `settleLateReport` charges it.
+        if (message) {
+          await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(message._id));
+        }
         break;
       }
     }
@@ -763,31 +821,14 @@ export async function applyTerminalSettlement(
     // Settle the cost AFTER the message + job patches commit their
     // statuses. Doing it last means a hypothetical settle failure
     // never blocks the message's terminal-state write, which is the
-    // user-visible part of finalize. Stale recovery skips this
-    // entirely (see the per-kind comment above). Without usage this releases
-    // the budget reservation.
+    // user-visible part of finalize. Stale recovery has no usage and released
+    // the reservation above. Without usage this releases it too.
     if (outcome.kind !== "stale") {
       if (!message) {
         return "orphaned";
       }
-      const groundSandbox = message.groundSandbox === true;
-      const thread = groundSandbox ? await ctx.db.get(message.threadId) : null;
       const usage = usageForChatRollup(outcome, message);
-      await settleChatReplyUsage(ctx, {
-        jobId: outcome.jobId,
-        assistantMessageId: outcome.assistantMessageId,
-        payer: {
-          ownerTokenIdentifier: message.ownerTokenIdentifier,
-          groundSandbox,
-          repositoryId: thread?.repositoryId ?? null,
-        },
-        occurredAtMs: now,
-        usage,
-      });
-      await recordSandboxSessionActivityForReply(ctx, {
-        assistantMessage: message,
-        costUsd: usage?.costUsd,
-      });
+      await settleMessageUsage(ctx, { jobId: outcome.jobId, message, occurredAtMs: now, usage });
     }
 
     return "applied";
@@ -939,6 +980,10 @@ export const markAssistantReplyRunning = internalMutation({
 
     await ctx.db.patch(args.assistantMessageId, {
       status: "streaming",
+    });
+    await ctx.scheduler.runAfter(ABANDONED_REPLY_CHECK_DELAY_MS, internal.chat.streaming.settleAbandonedReply, {
+      assistantMessageId: args.assistantMessageId,
+      jobId: args.jobId,
     });
     return { started: true as const };
   },
@@ -1534,26 +1579,62 @@ export const settleOrphanedReplyUsage = internalMutation({
   },
 });
 
+async function recoverStaleReply(ctx: MutationCtx, args: { jobId: Id<"jobs">; errorMessage?: string }): Promise<void> {
+  const job = await ctx.db.get(args.jobId);
+  // Eligibility pre-check stays at the call site so we skip every
+  // read (message lookup, fold/drain, stream load) when the job is
+  // not actually stale. `failStaleActiveJob` inside the shared
+  // settlement re-checks the lease as a second-level guard.
+  if (!isJobStaleAndRecoverable(job, Date.now(), { expectedKind: "chat" })) {
+    return;
+  }
+
+  await applyTerminalSettlement(ctx, {
+    kind: "stale",
+    jobId: args.jobId,
+    errorMessage: args.errorMessage ?? STALE_CHAT_JOB_ERROR_MESSAGE,
+  });
+}
+
 export const recoverStaleChatJob = internalMutation({
   args: {
     jobId: v.id("jobs"),
     errorMessage: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const now = Date.now();
-    const job = await ctx.db.get(args.jobId);
-    // Eligibility pre-check stays at the call site so we skip every
-    // read (message lookup, fold/drain, stream load) when the job is
-    // not actually stale. `failStaleActiveJob` inside the shared
-    // settlement re-checks the lease as a second-level guard.
-    if (!isJobStaleAndRecoverable(job, now, { expectedKind: "chat" })) {
-      return;
-    }
+    await recoverStaleReply(ctx, args);
+  },
+});
 
-    await applyTerminalSettlement(ctx, {
-      kind: "stale",
-      jobId: args.jobId,
-      errorMessage: args.errorMessage ?? STALE_CHAT_JOB_ERROR_MESSAGE,
-    });
+/**
+ * Settle a reply whose action died without doing so. Scheduled when the reply
+ * starts, for a time when the action can no longer be alive, and a no-op for a
+ * reply that settled.
+ *
+ * The stale sweep only finds active jobs that still have their message. A reply
+ * that was stopped, or whose conversation or repository was deleted, would
+ * otherwise hold its reservation until the billing cycle ends.
+ */
+export const settleAbandonedReply = internalMutation({
+  args: {
+    assistantMessageId: v.id("messages"),
+    jobId: v.id("jobs"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args): Promise<null> => {
+    const message = await ctx.db.get(args.assistantMessageId);
+    // Settling always fills the content; see the `cancelled` case above.
+    if (message?.status === "cancelled" && !message.content) {
+      await applyTerminalSettlement(ctx, {
+        kind: "cancelled",
+        assistantMessageId: args.assistantMessageId,
+        jobId: args.jobId,
+        reason: message.errorMessage || "Cancelled by user.",
+      });
+    } else {
+      await recoverStaleReply(ctx, { jobId: args.jobId });
+    }
+    await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(args.assistantMessageId));
+    return null;
   },
 });

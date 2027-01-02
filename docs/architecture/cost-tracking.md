@@ -229,9 +229,9 @@ Then the lifecycle writes the user usage event / rollups through
 
 The settlement surfaces remain the same feature paths:
 
-- Chat terminal mutations call the lifecycle once for completed, failed, and
-  cancelled replies. Stale recovery still skips settlement because no reliable
-  usage data exists.
+- Chat terminal mutations call the lifecycle for completed, failed, and
+  cancelled replies. Stale recovery charges nothing because no usage was reported;
+  it only releases the reservation (see "Stale chat recovery").
 - System Design publication, artifact drafts, and Mermaid repair route through
   `convex/lib/sandboxLibraryGenerationAccounting.ts`, now a thin adapter to
   the lifecycle.
@@ -283,8 +283,8 @@ step in the rollout plan.
 
 **Partial / cancelled / failed replies.** The gateway's `finalUsage` /
 `finalCostUsd` promises can settle even after an abort if the upstream sent its
-final usage frame before tear-down. When a user stops a reply and they carry no
-usage, `estimateStoppedUsage` (`convex/chat/replyStreamController.ts`) keeps the
+final usage frame before tear-down. When a user stops a reply, or its repository
+is deleted mid-reply, and they carry no usage, `estimateStoppedUsage` (`convex/chat/replyStreamController.ts`) keeps the
 reported usage of finished steps and estimates only the step that was cut off:
 UTF-8 bytes / 4 of the system prompt, user prompt and received text, all priced
 as uncached. Hidden reasoning, tool calls and tool results of that step are not
@@ -295,6 +295,13 @@ aborted-orphan) and the
 fail/cancel mutations persist whatever was returned, including partial cost
 (`convex/chat/streaming.ts`). The daily cap settles on
 partial cost too — better partial-pretty-good than none-at-all.
+
+**Provider or tool that never answers after Stop.** The AI SDK reports an abort
+only once its pending read returns. Five seconds after `abort()` the gateway
+gives up (`ABORT_SETTLE_TIMEOUT_MS` in `convex/lib/llmGateway.ts`): the stream
+ends, the `final*` promises reject, and the concurrency slot is released once.
+The reply then settles on the estimate above. A reply that is not aborted has no
+such limit.
 
 **Stop before the model starts.** The whole reservation is released:
 `cancelInFlightReply` settles a job that is still queued, and the action settles
@@ -314,13 +321,26 @@ the owner it read earlier. A reply whose message or job disappears while it is
 still queued never starts the model, and `markAssistantReplyRunning` releases its
 reservation by source id.
 
-**Stale chat recovery.** Stale-recovery in `convex/chat/streaming.ts:626-645`
-deliberately does NOT settle cost. The action that stalled never reached the
-finalize / fail mutation, so the usage is unknown. Recording an arbitrary
-fixed cost would either double-count (if the action actually completed and
-its settlement raced the recovery) or fabricate spend. The trade-off is
-accepted: a stalled reply may slip the daily cap by its actual cost, but the
-recovery itself is rare.
+**Stale chat recovery.** When a lease expires, the sweep fails the reply and
+releases its reservation without charging. A queued reply can no longer start, so
+that is final. A running reply may still have a live action: a Node action can run
+for 25 minutes and the lease lasts 10. If it reports usage later, the terminal
+mutation keeps the failed status and text, and records only the cost.
+`userUsageEvents.by_sourceId` keeps that to one charge.
+
+**Final settlement that fails.** Convex retries `runMutation` from a Node action
+when the connection fails, with an identifier that keeps it from running twice. It
+does not retry an error thrown by the mutation. `retrySettlement`
+(`convex/chat/replySession.ts`) makes three attempts in total. Repeating a settlement that
+did commit changes nothing. If every attempt fails, the reported usage is lost and
+the reservation is released as below.
+
+**Action that dies without settling.** The sweep handles a reply that is still
+active. It cannot find one that was stopped, or whose message or job was deleted,
+so `markAssistantReplyRunning` also schedules `settleAbandonedReply` for 26 minutes
+plus one lease after the start, when the action can no longer be alive. It saves the
+text that had been streamed, releases the reservation, and leaves a settled reply
+alone. The usage is unknown, so nothing is charged.
 
 **Settlement bug ("daily cap doesn't trigger").** If a metered path bypasses
 `settleUsageLifecycle`, runaway spend won't bounce off the cap. The
