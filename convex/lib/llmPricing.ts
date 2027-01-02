@@ -36,7 +36,7 @@ import type { LlmProvider, NormalizedUsage } from "./llmProvider";
 export interface LlmPricing {
   /** USD per 1 M input (uncached prompt) tokens. */
   inputPerMillion: number;
-  /** USD per 1 M output (completion + tool args) tokens. */
+  /** USD per 1 M output tokens (text + tool args, plus reasoning unless `reasoningPerMillion` is set). */
   outputPerMillion: number;
   /**
    * USD per 1 M cache-read input tokens. Anthropic prices cache reads
@@ -57,11 +57,11 @@ export interface LlmPricing {
    */
   cacheWritePerMillion?: number;
   /**
-   * USD per 1 M reasoning tokens. OpenAI charges reasoning at the
-   * output rate; we model it as its own field so a future provider
-   * with a different reasoning tier can land without changing the
-   * call site. When `undefined`, the math falls back to charging
-   * reasoning at the output rate (current OpenAI behaviour).
+   * USD per 1 M reasoning tokens, for a model that prices reasoning
+   * differently from the rest of its output. It replaces
+   * `outputPerMillion` for the reasoning portion of `outputTokens`; it
+   * is never charged on top. When `undefined`, all of `outputTokens`
+   * bills at the output rate (current OpenAI and Anthropic behaviour).
    */
   reasoningPerMillion?: number;
 }
@@ -185,14 +185,18 @@ export function getPricing(provider: LlmProvider, modelName: string): LlmPricing
  * (heuristic path, pricing miss) from "the model truly cost $0.00"
  * (catalog'd model that genuinely returned zero tokens).
  *
- * Cache + reasoning tokens are priced when both the field is present
- * AND the pricing tier defines a rate for it. A model that does not
- * surface `cachedInputTokens` simply contributes nothing on the
- * cache-read line — no over-charging.
+ * Each token is charged once. Cache tokens are separate from
+ * `inputTokens`, so they add their own lines. Reasoning tokens are
+ * already part of `outputTokens` (see {@link NormalizedUsage}), so they
+ * only move between rates. A model that does not surface
+ * `cachedInputTokens` simply contributes nothing on the cache-read line.
  */
 export function estimateCostUsd(provider: LlmProvider, modelName: string, usage: NormalizedUsage): number | undefined {
   const pricing = getPricing(provider, modelName);
-  if (!pricing) return undefined;
+  return pricing ? computeCostUsd(pricing, usage) : undefined;
+}
+
+function computeCostUsd(pricing: LlmPricing, usage: NormalizedUsage): number | undefined {
   const { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, reasoningTokens } = usage;
   // Require at least one core token field to attribute meaningful
   // cost. A call with neither input nor output tokens is a degenerate
@@ -206,7 +210,17 @@ export function estimateCostUsd(provider: LlmProvider, modelName: string, usage:
     cost += (inputTokens / 1_000_000) * pricing.inputPerMillion;
   }
   if (outputTokens !== undefined) {
-    cost += (outputTokens / 1_000_000) * pricing.outputPerMillion;
+    if (pricing.reasoningPerMillion === undefined) {
+      // One rate for all output. Do not split the sum: the extra rounding
+      // error can push `costUsdToCents` up by a cent.
+      cost += (outputTokens / 1_000_000) * pricing.outputPerMillion;
+    } else {
+      // `reasoningTokens` is a subset of `outputTokens`. Keep it in that
+      // range so a malformed count cannot bill tokens that do not exist.
+      const reasoningPortion = Math.min(Math.max(reasoningTokens ?? 0, 0), outputTokens);
+      cost += ((outputTokens - reasoningPortion) / 1_000_000) * pricing.outputPerMillion;
+      cost += (reasoningPortion / 1_000_000) * pricing.reasoningPerMillion;
+    }
   }
   if (cachedInputTokens !== undefined) {
     // Fall back to the full input rate when the model does not declare
@@ -218,12 +232,6 @@ export function estimateCostUsd(provider: LlmProvider, modelName: string, usage:
   }
   if (cacheWriteTokens !== undefined && pricing.cacheWritePerMillion !== undefined) {
     cost += (cacheWriteTokens / 1_000_000) * pricing.cacheWritePerMillion;
-  }
-  if (reasoningTokens !== undefined) {
-    // Fall back to the output rate when the model does not declare a
-    // dedicated reasoning tier — OpenAI's published behaviour today.
-    const reasoningRate = pricing.reasoningPerMillion ?? pricing.outputPerMillion;
-    cost += (reasoningTokens / 1_000_000) * reasoningRate;
   }
   return cost;
 }
@@ -255,8 +263,10 @@ export function costUsdToCents(costUsd: number | undefined): number | undefined 
  * Test-only export — exposes the list of priced `(provider, model)`
  * keys so the catalog-coverage assertion in `llmCatalog.test.ts` can
  * cross-check the catalog against the pricing table without reaching
- * into the module's private `PRICING` map.
+ * into the module's private `PRICING` map, and the cost math so a
+ * reasoning tier can be tested before any catalog model has one.
  */
 export const TEST_INTERNALS = {
   pricingKeys: () => Object.keys(PRICING),
+  computeCostUsd,
 } as const;

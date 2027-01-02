@@ -343,7 +343,7 @@ const USAGE_COPY = {
     llmTokens: {
       label: "Total Tokens",
       description:
-        "Total tokens recorded in this cycle, including input, output, cached input, cache writes, and reasoning tokens.",
+        "Total tokens recorded in this cycle, including input, cached input, cache writes, and output. Output includes reasoning tokens.",
       detail: "total tokens",
     },
     usageRecords: {

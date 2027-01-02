@@ -99,6 +99,9 @@ const REPLY_CONTEXT_OVERFETCH_FACTOR = 4;
  *      signal and must not enter the LLM context as blank turns. This is
  *      handled here — alongside the mode filter — so the cap math below is
  *      computed against post-filter survivors, not raw rows.
+ *   3. **Textless cancellation filter.** A reply stopped before it wrote
+ *      anything stores the cancellation notice as its content. That is UI
+ *      copy, not something the assistant said. Partial replies are kept.
  *
  * The function over-fetches `limit * REPLY_CONTEXT_OVERFETCH_FACTOR` rows
  * from the `by_threadId` index and then keeps the newest `limit` survivors.
@@ -130,6 +133,9 @@ async function loadReplyContextMessages(
       return false;
     }
     if (message.role === "assistant" && message.mode !== undefined && message.mode !== effectiveMode) {
+      return false;
+    }
+    if (message.role === "assistant" && message.status === "cancelled" && message.content === message.errorMessage) {
       return false;
     }
     return true;
