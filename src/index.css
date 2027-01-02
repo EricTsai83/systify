@@ -6,6 +6,7 @@
  *   - tokens.css     — `@theme`, `:root`, `.dark`, design system rules
  *   - base.css       — `@layer base`, theme-swap helper
  *   - animations.css — keyframes/utilities used across the app shell
+ *   - markdown.css   — fixes for the shared `<Markdown>` renderer
  *   - marketing.css  — homepage narrative + cat scene
  *
  * If you're adding a new utility/keyframe, decide first whether it's
@@ -26,4 +27,5 @@
 @import "./styles/tokens.css";
 @import "./styles/base.css";
 @import "./styles/animations.css";
+@import "./styles/markdown.css";
 @import "./styles/marketing.css";

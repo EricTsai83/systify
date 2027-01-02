@@ -1,0 +1,13 @@
+/*
+ * Shared `<Markdown>` renderer (`src/components/markdown.tsx`).
+ *
+ * Streamdown 2.5.0 renders each code line as a bare `<span>` with no newline
+ * between lines, and only makes those spans `display: block` when line numbers
+ * are on. We turn line numbers off, so restore the line breaks here. Fixed
+ * upstream in 2.6.0; remove this rule once the installed version includes it.
+ *
+ * Keep this file plain CSS: `markdown.test.tsx` loads it into jsdom as is.
+ */
+.systify-markdown [data-streamdown="code-block-body"] code > span {
+  display: block;
+}
