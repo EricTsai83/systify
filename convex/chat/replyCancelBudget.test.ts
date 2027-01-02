@@ -549,8 +549,13 @@ describe("a reply whose job is deleted with its repository still settles its res
       await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
     });
     await turn.runAction();
-    // The aborted request reported no usage, so there is nothing to charge.
-    await expectDeletedReplyRefunded(turn);
+    // The aborted request reported no usage, so it is charged by estimate, like a Stop.
+    const state = await turn.read();
+    expect(state).toMatchObject({ message: null, job: null, reservation: "settled", reservedUsd: 0 });
+    expect(state.events).toHaveLength(1);
+    expect(state.events[0]).toMatchObject({ ownerTokenIdentifier: OWNER, outputTokens: 2 });
+    expect(state.events[0].costUsd).toBeGreaterThan(0);
+    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
   });
 
   test("after the model starts, when the reply finishes before the action notices", async () => {

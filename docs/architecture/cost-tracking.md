@@ -283,8 +283,9 @@ step in the rollout plan.
 
 **Partial / cancelled / failed replies.** The gateway's `finalUsage` /
 `finalCostUsd` promises can settle even after an abort if the upstream sent its
-final usage frame before tear-down. When a user stops a reply and they carry no
-usage, `estimateStoppedUsage` (`convex/chat/replyStreamController.ts`) keeps the
+final usage frame before tear-down. When a reply is stopped, or aborted because
+its repository was deleted, and they carry no usage, `estimateAbortedUsage`
+(`convex/chat/replyStreamController.ts`) keeps the
 reported usage of finished steps and estimates only the step that was cut off:
 UTF-8 bytes / 4 of the system prompt, user prompt and received text, all priced
 as uncached. Hidden reasoning, tool calls and tool results of that step are not
@@ -309,7 +310,7 @@ that is under way would lose the usage of its finished steps.
 
 **Conversation deleted before its reply settles.** Deleting never refunds,
 because the model may already be spending. The action settles when it ends, as
-usual: real usage if the gateway reported any, otherwise a release. The assistant
+usual: reported or estimated usage if the model started, otherwise a release. The assistant
 message names whom to charge. When it or its job is gone, the terminal mutation
 answers `orphaned` and the action settles through `settleOrphanedReplyUsage` with
 the owner it read earlier. A reply whose message or job disappears while it is

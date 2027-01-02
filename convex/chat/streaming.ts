@@ -4,6 +4,7 @@ import { type MutationCtx, internalMutation, internalQuery, query } from "../_ge
 import { artifactKindValidator } from "../schema";
 import { loadOwnedDoc } from "../lib/ownedDocs";
 import { CHAT_JOB_LEASE_MS } from "../lib/rateLimit";
+import { demoDeadline } from "../lib/demoPolicy";
 import { jobCancellationStatusValidator, startedResultValidator } from "../lib/functionResultSchemas";
 import { costUsdToCents } from "../lib/llmPricing";
 import { logInfo, logWarn } from "../lib/observability";
@@ -1525,6 +1526,10 @@ export const settleOrphanedReplyUsage = internalMutation({
   returns: v.null(),
   handler: async (ctx, args): Promise<null> => {
     const { assistantMessageId, jobId, payer, ...usage } = args;
+    if (payer && (await demoDeadline(ctx, payer.ownerTokenIdentifier)) === null) {
+      // The account was erased while the reply ran. Nothing would erase a new row.
+      return null;
+    }
     if (payer) {
       await settleChatReplyUsage(ctx, { jobId, assistantMessageId, payer, occurredAtMs: Date.now(), usage });
     } else {

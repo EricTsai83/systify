@@ -15,6 +15,7 @@ import { api, internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
 import { estimateCostUsd } from "../lib/llmPricing";
 import { assertSandboxDailyCostBudget, consumeSandboxDailyCost } from "../lib/rateLimit";
+import { insertTestRepository } from "../../test/convex/fixtures";
 import { createRateLimitedTestConvex, type SystifyTestConvex } from "../../test/convex/harness";
 import { createReplyStreamController } from "./replyStreamController";
 
@@ -337,3 +338,145 @@ test.each([
     10,
   );
 });
+
+test.each([
+  { ending: "stopped", writeFails: false },
+  { ending: "stopped", writeFails: true },
+  { ending: "deleted", writeFails: false },
+])(
+  "a reply $ending while saving a finished step keeps what that step produced (a later write fails: $writeFails)",
+  async ({ ending, writeFails }) => {
+    const t = createRateLimitedTestConvex();
+    const ids = await seedReply(t);
+    await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
+      assistantMessageId: ids.assistantMessageId,
+      jobId: ids.jobId,
+    });
+    const repositoryId = await insertTestRepository(t, { ownerTokenIdentifier: OWNER });
+    const sandboxId = await t.run(
+      async (ctx) =>
+        await ctx.db.insert("sandboxes", {
+          repositoryId,
+          ownerTokenIdentifier: OWNER,
+          provider: "daytona",
+          sourceAdapter: "git_clone",
+          remoteId: "remote",
+          status: "ready",
+          workDir: "/workspace",
+          repoPath: "/workspace/repo",
+          cpuLimit: 2,
+          memoryLimitGiB: 4,
+          diskLimitGiB: 10,
+          ttlExpiresAt: Date.now() + 60_000,
+          autoStopIntervalMinutes: 10,
+          autoArchiveIntervalMinutes: 60,
+          autoDeleteIntervalMinutes: 1440,
+          networkBlockAll: false,
+        }),
+    );
+    const toolCallIds = ["a", "b", "c"];
+    let requests = 0;
+    mocks.model = new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => {
+        abortSignal?.throwIfAborted();
+        requests += 1;
+        const chunks: StreamPart[] = [
+          ...textParts(TEXT),
+          { type: "text-delta", id: "1", delta: TEXT },
+          { type: "text-end", id: "1" },
+          { type: "reasoning-start", id: "2" },
+          { type: "reasoning-delta", id: "2", delta: TEXT },
+          { type: "reasoning-delta", id: "2", delta: TEXT },
+          { type: "reasoning-end", id: "2" },
+          ...toolCallIds.map(
+            (toolCallId): StreamPart => ({ type: "tool-call", toolCallId, toolName: "read", input: "{}" }),
+          ),
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: undefined },
+            usage: {
+              inputTokens: { total: 1_000, noCache: 1_000, cacheRead: undefined, cacheWrite: undefined },
+              outputTokens: { total: 90, text: 90, reasoning: undefined },
+            },
+          },
+        ];
+        return { stream: simulateReadableStream({ chunks }) };
+      },
+    });
+    let notifyNoticed = () => {};
+    const noticed = new Promise<void>((resolve) => {
+      notifyNoticed = resolve;
+    });
+    let firstWrite = true;
+    let reasoningWrites = 0;
+    const ctx = {
+      runQuery: async (ref: FunctionReference<"query">, args: Record<string, unknown>) => {
+        const result = await t.query(ref, args);
+        if (
+          getFunctionName(ref) === "chat/streaming:getJobCancellationStatus" &&
+          (result.cancelled || result.jobMissing)
+        ) {
+          // After the controller has handled this result.
+          setTimeout(notifyNoticed, 0);
+        }
+        return result;
+      },
+      runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
+        // The SDK reads ahead, so the whole step finishes during the first write.
+        if (firstWrite && getFunctionName(ref) === "chat/streaming:markAssistantFirstContentAt") {
+          firstWrite = false;
+          if (ending === "stopped") {
+            await stop(t, ids.threadId);
+          } else {
+            await t.run(async (ctx) => await ctx.db.delete(ids.jobId));
+          }
+          await noticed;
+        }
+        if (getFunctionName(ref) === "chat/streaming:appendAssistantReasoningDelta") {
+          reasoningWrites += 1;
+        }
+        if (
+          writeFails &&
+          getFunctionName(ref) === "chat/streaming:appendAssistantToolCallEvent" &&
+          args.toolCallId === "a" &&
+          args.type === "start"
+        ) {
+          throw new Error("Lost connection");
+        }
+        return await t.mutation(ref, args);
+      },
+    } as unknown as ActionCtx;
+
+    const controller = createReplyStreamController(ctx, ids);
+    const outcome = await controller.consume({
+      threadId: ids.threadId,
+      groundingAudit: {
+        ownerTokenIdentifier: OWNER,
+        sandboxTooling: { sandboxId, remoteId: "remote", repoPath: "/workspace/repo" },
+      },
+      modelChoice: { provider: "openai", modelName: "gpt-5.5", reasoningEffort: undefined, capability: "sandbox" },
+      systemPrompt: "System prompt",
+      userPromptText: "User prompt",
+      sandboxTools: { read: tool({ inputSchema: z.object({}), execute: async () => "file contents" }) },
+    });
+
+    // Only the check between steps can have noticed: the poll was never started.
+    expect(requests).toBe(1);
+    expect(outcome.usage).toMatchObject({ inputTokens: 1_000, outputTokens: 90 });
+    const saved = await t.run(async (ctx) => ({
+      events: await ctx.db.query("messageToolCallEvents").take(20),
+      audit: await ctx.db.query("sandboxToolCallLog").take(20),
+    }));
+    const finished = saved.events.filter((event) => event.type === "end").map((event) => event.toolCallId);
+    if (ending === "stopped") {
+      expect(outcome).toMatchObject({ kind: "cancelled", finalDelta: TEXT + TEXT });
+      expect(finished.sort()).toEqual(toolCallIds);
+      expect(saved.audit).toHaveLength(toolCallIds.length);
+      // A backlog is written in one go, so it does not delay the settlement.
+      expect(reasoningWrites).toBe(1);
+    } else {
+      expect(outcome.kind).toBe("aborted_orphan");
+      expect(saved).toEqual({ events: [], audit: [] });
+    }
+  },
+);

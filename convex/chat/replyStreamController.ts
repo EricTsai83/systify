@@ -149,7 +149,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   let pollingStarted = false;
   let pollingStopped = false;
 
-  // Model usage seen on the stream, for `estimateStoppedUsage`.
+  // Model usage seen on the stream, for `estimateAbortedUsage`.
   const finishedStepsUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0 };
   let modelStarted = false;
   let stepInProgress = false;
@@ -162,7 +162,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   };
 
   const flushTextIfNeeded = async () => {
-    if (pendingDelta.length >= STREAM_FLUSH_THRESHOLD) {
+    // Once stopped, the rest stays buffered and is saved with the final settlement.
+    if (!wasCancelled && pendingDelta.length >= STREAM_FLUSH_THRESHOLD) {
       flushUnconfirmed = true;
       await ctx.runMutation(internal.chat.streaming.appendAssistantStreamChunk, {
         assistantMessageId: controllerArgs.assistantMessageId,
@@ -179,7 +180,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     if (pendingReasoningDelta.length === 0) {
       return;
     }
-    if (!options?.force && pendingReasoningDelta.length < STREAM_FLUSH_THRESHOLD) {
+    // Once stopped, write the rest in one go, so a backlog does not delay the settlement.
+    if (!options?.force && (wasCancelled || pendingReasoningDelta.length < STREAM_FLUSH_THRESHOLD)) {
       return;
     }
     const delta = pendingReasoningDelta;
@@ -239,13 +241,13 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   };
 
   /**
-   * Usage of a stopped reply. An abort drops the SDK's totals, so finished steps
-   * are summed from what the provider reported, and the step that was cut off is
-   * estimated from its prompt and received text, with the whole prompt priced as
+   * Usage of a reply that was stopped or deleted midway. An abort drops the
+   * SDK's totals, so finished steps are summed from what the provider reported,
+   * and the step that was cut off is estimated from its prompt and received text, with the whole prompt priced as
    * uncached. Hidden reasoning, tool calls and tool results of that step are not
    * counted, so this can be lower than the real cost.
    */
-  const estimateStoppedUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
+  const estimateAbortedUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
     // Stopped before the provider started responding: nothing was spent.
     if (!modelStarted) {
       return {};
@@ -269,7 +271,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     // After an abort the totals either reject or, once a step has finished,
     // resolve with every field undefined.
     const isReported = reported.inputTokens !== undefined || reported.outputTokens !== undefined;
-    return isReported || !wasCancelled ? reported : estimateStoppedUsage(args);
+    const wasAborted = wasCancelled || generationAborted;
+    return isReported || !wasAborted ? reported : estimateAbortedUsage(args);
   };
 
   const readGatewayUsage = async (
@@ -446,16 +449,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     }
     const toolCallMap = new Map<string, { toolName: string; inputSummary: string; startedAt: number }>();
 
-    for await (const part of stream.fullStream) {
-      trackModelUsage(part);
-      if (generationAborted) {
-        break;
-      }
-      if (wasCancelled) {
-        // The SDK reads ahead while we write, so drain what it already received
-        // for its usage. The stream was aborted, so it ends here.
-        continue;
-      }
+    const savePart = async (part: TextStreamPart<ToolSet>): Promise<void> => {
       switch (part.type) {
         case "text-delta": {
           // Buffer before any await, so a failing write cannot lose this text.
@@ -655,6 +649,31 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         }
         default:
           break;
+      }
+    };
+
+    for await (const part of stream.fullStream) {
+      trackModelUsage(part);
+      // The SDK reads ahead while we write, so an aborted stream still delivers
+      // what it already received, and then ends. After a Stop that is saved like
+      // any other part: finished tools need their result and audit row. After a
+      // delete there is nowhere to save it, so only its usage is kept.
+      if (generationAborted) {
+        continue;
+      }
+      try {
+        await savePart(part);
+      } catch (error) {
+        if (!wasCancelled && !generationAborted) {
+          throw error;
+        }
+        // The parts still to come carry usage the provider has billed.
+        logWarn("chat", "aborted_reply_part_not_saved", {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          partType: part.type,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   };
