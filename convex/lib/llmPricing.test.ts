@@ -95,6 +95,21 @@ describe("estimateCostUsd", () => {
     );
   });
 
+  test("a negative reasoning count does not add output tokens", () => {
+    const pricing = { inputPerMillion: 1, outputPerMillion: 10, reasoningPerMillion: 4 };
+    expect(TEST_INTERNALS.computeCostUsd(pricing, { outputTokens: 1_000_000, reasoningTokens: -100_000 })).toBeCloseTo(
+      10,
+    );
+  });
+
+  test("the reasoning share does not change the daily-cap charge when rates match", () => {
+    // 3,568 @ $5/M + 72 @ $30/M is exactly $0.02. Summing the output in two
+    // parts gives 0.020000000000000004, which would round up to 3 cents.
+    const usage = { inputTokens: 3_568, outputTokens: 72 };
+    expect(costUsdToCents(estimateCostUsd("openai", "gpt-5.5", usage))).toBe(2);
+    expect(costUsdToCents(estimateCostUsd("openai", "gpt-5.5", { ...usage, reasoningTokens: 16 }))).toBe(2);
+  });
+
   test("a (provider, model) pair from one provider cannot resolve through the other", () => {
     // The gpt-5.5 entry lives under openai: — looking it up under anthropic: misses.
     expect(estimateCostUsd("anthropic", "gpt-5.5", { inputTokens: 1, outputTokens: 1 })).toBeUndefined();

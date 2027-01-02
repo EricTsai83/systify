@@ -210,12 +210,17 @@ function computeCostUsd(pricing: LlmPricing, usage: NormalizedUsage): number | u
     cost += (inputTokens / 1_000_000) * pricing.inputPerMillion;
   }
   if (outputTokens !== undefined) {
-    // `reasoningTokens` is a subset of `outputTokens`. Cap it there so a
-    // malformed count cannot bill more tokens than the output total.
-    const reasoningPortion = Math.min(reasoningTokens ?? 0, outputTokens);
-    const reasoningRate = pricing.reasoningPerMillion ?? pricing.outputPerMillion;
-    cost += ((outputTokens - reasoningPortion) / 1_000_000) * pricing.outputPerMillion;
-    cost += (reasoningPortion / 1_000_000) * reasoningRate;
+    if (pricing.reasoningPerMillion === undefined) {
+      // One rate for all output. Do not split the sum: the extra rounding
+      // error can push `costUsdToCents` up by a cent.
+      cost += (outputTokens / 1_000_000) * pricing.outputPerMillion;
+    } else {
+      // `reasoningTokens` is a subset of `outputTokens`. Keep it in that
+      // range so a malformed count cannot bill tokens that do not exist.
+      const reasoningPortion = Math.min(Math.max(reasoningTokens ?? 0, 0), outputTokens);
+      cost += ((outputTokens - reasoningPortion) / 1_000_000) * pricing.outputPerMillion;
+      cost += (reasoningPortion / 1_000_000) * pricing.reasoningPerMillion;
+    }
   }
   if (cachedInputTokens !== undefined) {
     // Fall back to the full input rate when the model does not declare
