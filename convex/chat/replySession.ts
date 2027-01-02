@@ -60,6 +60,7 @@ import {
   type ReplyStreamOutcome,
 } from "./replyStreamController";
 import { createSandboxTools } from "./sandboxTools";
+import type { ReplyPayer } from "./streaming";
 
 const LIVE_SOURCE_PREP_FAILED_MESSAGE = "Live source couldn't be prepared. Retry the message.";
 
@@ -74,9 +75,9 @@ const LIVE_SOURCE_PREP_FAILED_MESSAGE = "Live source couldn't be prepared. Retry
  *   - `completed`        — finalize wrote `messages.status = "completed"`
  *   - `failed`           — fail wrote `messages.status = "failed"`
  *   - `cancelled`        — user-initiated stop landed
- *   - `aborted_orphan`   — the job row was deleted under us; no
- *                          mutation ran, so no message-status flip
- *                          either, but the action still consumed
+ *   - `aborted_orphan`   — message or job deleted under us; only the
+ *                          usage is settled, with no message-status
+ *                          flip, but the action still consumed
  *                          compute and the metric should reflect
  *                          the wasted session
  */
@@ -227,12 +228,31 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
 
   streamController.startCancellationPolling();
 
+  // Set once the context is read, which is always before the model is called.
+  let payer: ReplyPayer | undefined;
+
+  // The message or job was deleted mid-reply, so the terminal mutations can no
+  // longer tell whom to charge. Settle with what this action knows.
+  const exitOrphaned = async (usage?: GatewayUsage): Promise<void> => {
+    await ctx.runMutation(internal.chat.streaming.settleOrphanedReplyUsage, {
+      assistantMessageId: args.assistantMessageId,
+      jobId: args.jobId,
+      payer,
+      inputTokens: usage?.inputTokens,
+      outputTokens: usage?.outputTokens,
+      cachedInputTokens: usage?.cachedInputTokens,
+      reasoningTokens: usage?.reasoningTokens,
+      costUsd: usage?.costUsd,
+    });
+    emitSessionExit("aborted_orphan", usage);
+  };
+
   const markCancelled = async (cancelArgs: {
     finalDelta?: string;
     reason?: string;
     usage?: GatewayUsage;
   }): Promise<void> => {
-    await ctx.runMutation(internal.chat.streaming.markAssistantReplyCancelled, {
+    const result = await ctx.runMutation(internal.chat.streaming.markAssistantReplyCancelled, {
       assistantMessageId: args.assistantMessageId,
       jobId: args.jobId,
       finalDelta: cancelArgs.finalDelta,
@@ -244,13 +264,17 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
       reasoningTokens: cancelArgs.usage?.reasoningTokens,
       costUsd: cancelArgs.usage?.costUsd,
     });
+    if (result === "orphaned") {
+      await exitOrphaned(cancelArgs.usage);
+      return;
+    }
     emitSessionExit("cancelled", cancelArgs.usage);
   };
 
   const exitIfCancellationSettled = async (usage?: GatewayUsage): Promise<boolean> => {
     const cancellation = streamController.getCancellationState();
     if (cancellation.generationAborted) {
-      emitSessionExit("aborted_orphan", usage);
+      await exitOrphaned(usage);
       return true;
     }
     if (cancellation.wasCancelled) {
@@ -269,7 +293,7 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
       jobId: args.jobId,
     });
     if (status.jobMissing) {
-      emitSessionExit("aborted_orphan");
+      await exitOrphaned();
       return true;
     }
     if (status.cancelled) {
@@ -289,7 +313,7 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     syncStreamTelemetry();
     switch (outcome.kind) {
       case "completed": {
-        await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
+        const result = await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
           threadId: args.threadId,
           assistantMessageId: args.assistantMessageId,
           jobId: args.jobId,
@@ -301,6 +325,10 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
           costUsd: outcome.usage.costUsd,
           citationMap,
         });
+        if (result === "orphaned") {
+          await exitOrphaned(outcome.usage);
+          return;
+        }
         emitSessionExit("completed", outcome.usage);
         break;
       }
@@ -313,11 +341,11 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
         break;
       }
       case "aborted_orphan": {
-        emitSessionExit("aborted_orphan", outcome.usage);
+        await exitOrphaned(outcome.usage);
         break;
       }
       case "failed": {
-        await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+        const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
           assistantMessageId: args.assistantMessageId,
           jobId: args.jobId,
           errorMessage: outcome.errorMessage,
@@ -329,6 +357,10 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
           reasoningTokens: outcome.usage.reasoningTokens,
           costUsd: outcome.usage.costUsd,
         });
+        if (result === "orphaned") {
+          await exitOrphaned(outcome.usage);
+          return;
+        }
         emitSessionExit("failed", outcome.usage);
         break;
       }
@@ -355,6 +387,11 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     // so even a mid-action throw still produces a session metric tagged
     // with the right mode at queue time.
     telemetry.mode = replyContext.mode;
+    payer = {
+      ownerTokenIdentifier: replyContext.ownerTokenIdentifier,
+      groundSandbox: replyContext.grounding.flags.groundSandbox,
+      repositoryId: replyContext.grounding.repository?.repositoryId ?? null,
+    };
 
     // The queued message is also expected to be in the conversational
     // window so the model can see "what the user just asked" as the last
@@ -416,13 +453,17 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
         userPrompt,
         providerApiKeyEnvVar(modelChoice.provider),
       );
-      await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
+      const result = await ctx.runMutation(internal.chat.streaming.finalizeAssistantReply, {
         threadId: args.threadId,
         assistantMessageId: args.assistantMessageId,
         jobId: args.jobId,
         finalDelta: heuristicAnswer,
         citationMap: persistedCitationMap,
       });
+      if (result === "orphaned") {
+        await exitOrphaned();
+        return;
+      }
       emitSessionExit("completed");
       return;
     }
@@ -454,12 +495,16 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
             reason: error.reason,
           });
         }
-        await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+        const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
           assistantMessageId: args.assistantMessageId,
           jobId: args.jobId,
           errorMessage: LIVE_SOURCE_PREP_FAILED_MESSAGE,
           finalDelta: streamController.getBufferedText(),
         });
+        if (result === "orphaned") {
+          await exitOrphaned();
+          return;
+        }
         emitSessionExit("failed");
         return;
       }
@@ -494,7 +539,7 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
     if (await exitIfCancellationSettled(usage)) {
       return;
     }
-    await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
+    const result = await ctx.runMutation(internal.chat.streaming.failAssistantReply, {
       assistantMessageId: args.assistantMessageId,
       jobId: args.jobId,
       errorMessage: formatReplyStreamError(error),
@@ -506,6 +551,10 @@ export async function runAssistantReplySession(ctx: ActionCtx, args: ReplySessio
       reasoningTokens: usage?.reasoningTokens,
       costUsd: usage?.costUsd,
     });
+    if (result === "orphaned") {
+      await exitOrphaned(usage);
+      return;
+    }
     emitSessionExit("failed", usage);
   } finally {
     streamController.stopCancellationPolling();

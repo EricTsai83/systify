@@ -283,3 +283,52 @@ test("a conflicting WorkOS timestamp blocks deletion", async () => {
   expect(await t.run((ctx) => ctx.db.query("userPreferences").first())).not.toBeNull();
   expect(deleted).toEqual([]);
 });
+
+test.each([
+  { account: "erased", events: 0 },
+  { account: "still registered", events: 1 },
+])("a deleted reply that settles late records usage only for an account that exists ($account)", async (scenario) => {
+  const { t } = setup();
+  const ids = await t.run(async (ctx) => {
+    if (scenario.account !== "erased") {
+      await ctx.db.insert("demoAccounts", { tokenIdentifier: guest, expiresAt: now + 1, retryAt: now + 1 });
+    }
+    const threadId = await ctx.db.insert("threads", {
+      ownerTokenIdentifier: guest,
+      title: "Erased",
+      mode: "discuss",
+      lastMessageAt: now,
+    });
+    const jobId = await ctx.db.insert("jobs", {
+      threadId,
+      ownerTokenIdentifier: guest,
+      kind: "chat",
+      status: "running",
+      stage: "running",
+      progress: 0,
+      costCategory: "chat",
+      triggerSource: "user",
+    });
+    const assistantMessageId = await ctx.db.insert("messages", {
+      threadId,
+      jobId,
+      ownerTokenIdentifier: guest,
+      role: "assistant",
+      status: "streaming",
+      mode: "discuss",
+      content: "",
+    });
+    for (const id of [assistantMessageId, jobId, threadId]) {
+      await ctx.db.delete(id);
+    }
+    return { jobId, assistantMessageId };
+  });
+  await t.mutation(internal.chat.streaming.settleOrphanedReplyUsage, {
+    ...ids,
+    payer: { ownerTokenIdentifier: guest, groundSandbox: false, repositoryId: null },
+    inputTokens: 10,
+    outputTokens: 10,
+    costUsd: 0.01,
+  });
+  expect(await t.run(async (ctx) => await ctx.db.query("userUsageEvents").take(5))).toHaveLength(scenario.events);
+});

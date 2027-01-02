@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { costUsdToCents } from "./llmPricing";
 import { assertSandboxDailyCostBudget, consumeSandboxDailyCost, getSandboxReplyEstimateCents } from "./rateLimit";
-import { recordUserUsageEvent, reserveUserUsageBudget } from "./userCost";
+import { recordUserUsageEvent, reserveUserUsageBudget, settleBudgetReservation } from "./userCost";
 import {
   getUsageAccountingPolicy,
   normalizeUsageAccountingSourceId,
@@ -136,6 +136,18 @@ export async function releaseUsageLifecycleInMutation(ctx: MutationCtx, args: Li
     occurredAtMs: args.occurredAtMs,
   });
   return null;
+}
+
+/**
+ * Release a reservation by source id alone, for work that never started and
+ * whose owner can no longer be looked up. No-op once it is settled or released.
+ */
+export async function releaseUsageReservationInMutation(ctx: MutationCtx, sourceId: string): Promise<void> {
+  await settleBudgetReservation(ctx, {
+    sourceId: normalizeUsageAccountingSourceId(sourceId),
+    actualCostUsd: 0,
+    now: Date.now(),
+  });
 }
 
 export const reserveUsageLifecycle = internalMutation({

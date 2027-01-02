@@ -781,7 +781,7 @@ async function aggregateCyclePeriod(
   return summarizeBucket(total, byFeature);
 }
 
-async function settleBudgetReservation(
+export async function settleBudgetReservation(
   ctx: MutationCtx,
   args: {
     sourceId: string;
