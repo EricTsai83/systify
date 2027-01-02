@@ -33,13 +33,9 @@ vi.mock("../lib/sandboxLiveness", async (importOriginal) => ({
 
 const OWNER = "user|reply-cancel-budget";
 const RESERVATION_USD = 0.05;
-/** Longer than the controller's one-second cancellation poll. */
-const PAST_NEXT_POLL_MS = 1_200;
 
 type StreamPart =
   Awaited<ReturnType<MockLanguageModelV3["doStream"]>>["stream"] extends ReadableStream<infer Part> ? Part : never;
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** A turn queued by the real send, under a hard cap that fits one reservation. */
 async function queueTurn(options: { groundSandbox?: boolean } = {}) {
@@ -193,8 +189,18 @@ describe("Stop before the model starts returns the whole reservation", () => {
     expect(mocks.doStream).not.toHaveBeenCalled();
     expect(await turn.read()).toEqual(stopped);
 
-    await expect(turn.sendAgain()).resolves.toHaveProperty("jobId");
+    const again = await turn.sendAgain();
+    if (!("userMessageId" in again)) {
+      throw new Error("The second message was not queued");
+    }
     expect((await turn.read()).reservedUsd).toBe(RESERVATION_USD);
+
+    // The cancellation notice is UI copy, so the model must not see it as a reply.
+    const context = await turn.t.query(internal.chat.context.getReplyContext, {
+      threadId: turn.args.threadId,
+      userMessageId: again.userMessageId,
+    });
+    expect(context.messages.map((message) => message.content)).toEqual(["Hello", "Again"]);
   });
 
   test.each(["finishes", "fails"] as const)("while the sandbox is prepared and preparation %s", async (ending) => {
@@ -224,25 +230,39 @@ describe("Stop before the model starts returns the whole reservation", () => {
       assistantMessageId: turn.args.assistantMessageId,
       jobId: turn.args.jobId,
     });
+    let notifyNoticed = () => {};
+    const noticed = new Promise<void>((resolve) => {
+      notifyNoticed = resolve;
+    });
     const ctx = {
-      runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => turn.t.query(ref, args),
+      runQuery: async (ref: FunctionReference<"query">, args: Record<string, unknown>) => {
+        const result = await turn.t.query(ref, args);
+        if (getFunctionName(ref) === "chat/streaming:getJobCancellationStatus" && result.cancelled) {
+          // After the controller has handled this result.
+          setTimeout(notifyNoticed, 0);
+        }
+        return result;
+      },
       runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
         const result = await turn.t.mutation(ref, args);
         if (getFunctionName(ref) === "lib/rateLimit:acquireLlmConcurrency") {
           await turn.stop();
-          await sleep(PAST_NEXT_POLL_MS);
+          await noticed;
         }
         return result;
       },
     } as unknown as ActionCtx;
     // Like `fetch`, an already aborted signal rejects before anything is sent.
+    const requestSent = vi.fn();
     mocks.doStream.mockImplementation(async ({ abortSignal }: { abortSignal?: AbortSignal }) => {
       abortSignal?.throwIfAborted();
+      requestSent();
       throw new Error("The request was sent after Stop");
     });
 
     await runAssistantReplySession(ctx, turn.args);
 
+    expect(requestSent).not.toHaveBeenCalled();
     await expectFullRefund(turn);
   });
 });
