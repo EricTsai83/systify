@@ -11,7 +11,7 @@
  * message mutation selection.
  */
 
-import { stepCountIs, type ToolSet } from "ai";
+import { stepCountIs, type TextStreamPart, type ToolSet } from "ai";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
@@ -156,7 +156,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   };
 
   const flushTextIfNeeded = async () => {
-    if (pendingDelta.length >= STREAM_FLUSH_THRESHOLD) {
+    // Once stopped, the rest stays buffered and is saved with the final settlement.
+    if (!wasCancelled && pendingDelta.length >= STREAM_FLUSH_THRESHOLD) {
       flushUnconfirmed = true;
       await ctx.runMutation(internal.chat.streaming.appendAssistantStreamChunk, {
         assistantMessageId: controllerArgs.assistantMessageId,
@@ -173,7 +174,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     if (pendingReasoningDelta.length === 0) {
       return;
     }
-    if (!options?.force && pendingReasoningDelta.length < STREAM_FLUSH_THRESHOLD) {
+    // Once stopped, write the rest in one go, so a backlog does not delay the settlement.
+    if (!options?.force && (wasCancelled || pendingReasoningDelta.length < STREAM_FLUSH_THRESHOLD)) {
       return;
     }
     const delta = pendingReasoningDelta;
@@ -291,10 +293,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     }
   };
 
-  const runPollTick = async (): Promise<void> => {
-    if (pollingStopped) {
-      return;
-    }
+  /** For a reply that is already under way: a failed check must not end it, the next poll retries. */
+  const tryCheckCancellation = async (): Promise<void> => {
     try {
       await checkCancellation();
     } catch (error) {
@@ -304,6 +304,13 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  };
+
+  const runPollTick = async (): Promise<void> => {
+    if (pollingStopped) {
+      return;
+    }
+    await tryCheckCancellation();
     if (!wasCancelled && !generationAborted) {
       schedulePoll();
     }
@@ -345,16 +352,16 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           stopWhen: stepCountIs(SANDBOX_STEP_BUDGET),
           reasoningEffort: args.modelChoice.reasoningEffort,
           prepareStep: async ({ stepNumber }) => {
+            // The SDK awaits this right before every model request, so a Stop since
+            // the last poll aborts the request unsent. This costs one small query
+            // per request. A Stop that commits after the query has read the job
+            // still lets the request out; the poll then aborts it.
             if (stepNumber === 0) {
-              // The SDK awaits this right before the first request, so a Stop
-              // since the last poll aborts it unsent. This costs one small query
-              // per reply; if that query fails, the reply fails without sending.
-              // A Stop that commits after the query has read the job still lets
-              // the request out; the poll then aborts it. Later steps rely on
-              // the poll alone: the reply has already spent by then.
+              // Nothing is spent yet, so if the query fails, fail without sending.
               await checkCancellation();
               return undefined;
             }
+            await tryCheckCancellation();
             const remaining = SANDBOX_STEP_BUDGET - stepNumber;
             return {
               system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,
@@ -416,10 +423,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     }
     const toolCallMap = new Map<string, { toolName: string; inputSummary: string; startedAt: number }>();
 
-    for await (const part of stream.fullStream) {
-      if (wasCancelled || generationAborted) {
-        break;
-      }
+    const savePart = async (part: TextStreamPart<ToolSet>): Promise<void> => {
       switch (part.type) {
         case "text-delta": {
           // Buffer before any await, so a failing write cannot lose this text.
@@ -619,6 +623,30 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         }
         default:
           break;
+      }
+    };
+
+    for await (const part of stream.fullStream) {
+      // The reply was deleted, so there is nowhere to save the rest.
+      if (generationAborted) {
+        break;
+      }
+      // The SDK reads ahead while we write, so a stopped stream still delivers
+      // what it already received, and then ends. That is saved like any other
+      // part: finished tools need their result and audit row.
+      try {
+        await savePart(part);
+      } catch (error) {
+        if (!wasCancelled && !generationAborted) {
+          throw error;
+        }
+        // The parts still to come may hold finished work.
+        logWarn("chat", "aborted_reply_part_not_saved", {
+          assistantMessageId: controllerArgs.assistantMessageId,
+          jobId: controllerArgs.jobId,
+          partType: part.type,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   };
