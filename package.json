@@ -35,7 +35,19 @@
   "overrides": {
     "esbuild": "0.27.0",
     "shell-quote": "^1.8.4",
-    "mermaid": "^11.16.0"
+    "mermaid": "^11.16.0",
+    "@ai-sdk/provider-utils": "^4.0.33",
+    "@opentelemetry/core": "^2.11.0",
+    "@opentelemetry/instrumentation-http": "^0.222.0",
+    "@opentelemetry/propagator-jaeger": "^2.11.0",
+    "@typescript-eslint/typescript-estree": "^8.73.0",
+    "fast-xml-parser": "^5.12.1",
+    "katex": "^0.18.2",
+    "parse5": "^8.1.1",
+    "@opentelemetry/otlp-transformer": "^0.218.0",
+    "react-router": "^7.18.5",
+    "tar": "^8.2.2",
+    "ws": "^8.23.4"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.81",
