@@ -11,13 +11,14 @@
  * message mutation selection.
  */
 
-import { stepCountIs, type ToolSet } from "ai";
+import { stepCountIs, type TextStreamPart, type ToolSet } from "ai";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { STREAM_FLUSH_THRESHOLD } from "../lib/constants";
 import { LlmRateLimitError, streamViaGateway, type LlmStreamResult } from "../lib/llmGateway";
-import type { LlmProvider } from "../lib/llmProvider";
+import { estimateCostUsd } from "../lib/llmPricing";
+import type { LlmProvider, NormalizedUsage } from "../lib/llmProvider";
 import { emitMetric, logInfo, logWarn } from "../lib/observability";
 import type { ReasoningEffort, UserPickableCapability } from "./modelSelection";
 import { redact } from "./redaction";
@@ -42,6 +43,9 @@ const SANDBOX_STEP_BUDGET = 8;
  * cancellation while the reply streams.
  */
 const CANCELLATION_POLL_INTERVAL_MS = 1_000;
+
+/** Rough size of one token, for a stopped step the provider never reported on. */
+const UTF8_BYTES_PER_TOKEN = 4;
 
 export interface ReplyStreamTelemetry {
   hadTools: boolean;
@@ -145,6 +149,12 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   let pollingStarted = false;
   let pollingStopped = false;
 
+  // Model usage seen on the stream, for `estimateStoppedUsage`.
+  const finishedStepsUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0 };
+  let modelStarted = false;
+  let stepInProgress = false;
+  let stepText = "";
+
   const telemetry: ReplyStreamTelemetry = {
     hadTools: false,
     toolInvocations: 0,
@@ -205,7 +215,66 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     return undefined;
   };
 
-  const readGatewayUsage = async (modelChoice: Pick<ReplyStreamModelChoice, "provider" | "modelName">) => {
+  const trackModelUsage = (part: TextStreamPart<ToolSet>): void => {
+    switch (part.type) {
+      case "start-step":
+        modelStarted = true;
+        stepInProgress = true;
+        stepText = "";
+        break;
+      case "text-delta":
+      case "reasoning-delta":
+        stepText += part.text;
+        break;
+      case "finish-step": {
+        const { inputTokens, outputTokens, inputTokenDetails } = part.usage;
+        stepInProgress = false;
+        finishedStepsUsage.inputTokens += inputTokenDetails.noCacheTokens ?? inputTokens ?? 0;
+        finishedStepsUsage.outputTokens += outputTokens ?? 0;
+        finishedStepsUsage.cachedInputTokens += inputTokenDetails.cacheReadTokens ?? 0;
+        finishedStepsUsage.cacheWriteTokens += inputTokenDetails.cacheWriteTokens ?? 0;
+        break;
+      }
+    }
+  };
+
+  /**
+   * Usage of a stopped reply. An abort drops the SDK's totals, so finished steps
+   * are summed from what the provider reported, and the step that was cut off is
+   * estimated from its prompt and received text, with the whole prompt priced as
+   * uncached. Hidden reasoning, tool calls and tool results of that step are not
+   * counted, so this can be lower than the real cost.
+   */
+  const estimateStoppedUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
+    // Stopped before the provider started responding: nothing was spent.
+    if (!modelStarted) {
+      return {};
+    }
+    const usage: NormalizedUsage = { ...finishedStepsUsage };
+    if (stepInProgress) {
+      const promptBytes = countUtf8Bytes(args.systemPrompt) + countUtf8Bytes(args.userPromptText);
+      usage.inputTokens = finishedStepsUsage.inputTokens + Math.ceil(promptBytes / UTF8_BYTES_PER_TOKEN);
+      usage.outputTokens = finishedStepsUsage.outputTokens + Math.ceil(countUtf8Bytes(stepText) / UTF8_BYTES_PER_TOKEN);
+    }
+    return {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      costUsd: estimateCostUsd(args.modelChoice.provider, args.modelChoice.modelName, usage),
+    };
+  };
+
+  const readUsage = async (args: ConsumeReplyStreamArgs): Promise<GatewayUsage> => {
+    const reported = await readGatewayUsage(args.modelChoice);
+    // After an abort the totals either reject or, once a step has finished,
+    // resolve with every field undefined.
+    const isReported = reported.inputTokens !== undefined || reported.outputTokens !== undefined;
+    return isReported || !wasCancelled ? reported : estimateStoppedUsage(args);
+  };
+
+  const readGatewayUsage = async (
+    modelChoice: Pick<ReplyStreamModelChoice, "provider" | "modelName">,
+  ): Promise<GatewayUsage> => {
     if (!stream) {
       return {};
     }
@@ -322,7 +391,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         await flushReasoningIfNeeded({ force: true });
       }
 
-      const usage = await readGatewayUsage(args.modelChoice);
+      const usage = await readUsage(args);
       const terminal = terminalOutcome(usage);
       if (terminal) {
         return terminal;
@@ -345,7 +414,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         }
       }
 
-      const usage = await readGatewayUsage(args.modelChoice);
+      const usage = await readUsage(args);
       const terminal = terminalOutcome(usage);
       if (terminal) {
         return terminal;
@@ -366,8 +435,14 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     const toolCallMap = new Map<string, { toolName: string; inputSummary: string; startedAt: number }>();
 
     for await (const part of stream.fullStream) {
-      if (wasCancelled || generationAborted) {
+      trackModelUsage(part);
+      if (generationAborted) {
         break;
+      }
+      if (wasCancelled) {
+        // The SDK reads ahead while we write, so drain what it already received
+        // for its usage. The stream was aborted, so it ends here.
+        continue;
       }
       switch (part.type) {
         case "text-delta": {

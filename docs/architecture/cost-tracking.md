@@ -275,8 +275,15 @@ step in the rollout plan.
 
 **Partial / cancelled / failed replies.** The gateway's `finalUsage` /
 `finalCostUsd` promises can settle even after an abort if the upstream sent its
-final usage frame before tear-down. The chat action calls `readGatewayUsage`
-on every terminal exit path (success, cancel, fail, aborted-orphan) and the
+final usage frame before tear-down. When a user stops a reply and they carry no
+usage, `estimateStoppedUsage` (`convex/chat/replyStreamController.ts`) keeps the
+reported usage of finished steps and estimates only the step that was cut off:
+UTF-8 bytes / 4 of the system prompt, user prompt and received text, all priced
+as uncached. Hidden reasoning, tool calls and tool results of that step are not
+counted, so the recorded cost can be too low. A reply stopped before the
+provider starts responding records nothing, and a reply that fails on its own is not estimated. The
+chat action reads usage on every terminal exit path (success, cancel, fail,
+aborted-orphan) and the
 fail/cancel mutations persist whatever was returned, including partial cost
 (`convex/chat/streaming.ts`). The daily cap settles on
 partial cost too — better partial-pretty-good than none-at-all.

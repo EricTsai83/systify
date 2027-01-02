@@ -705,7 +705,10 @@ async function consumeSandboxBucket(
   const config = bucket === SANDBOX_USER_COST_BUCKET ? getSandboxUserCapConfig() : getSandboxRepositoryCapConfig();
   const status = await rateLimiter.limit(ctx, bucket, {
     key,
-    count: cents,
+    // The limiter throws, rather than denying, when one charge is larger than an
+    // untouched bucket can hold. That would roll back the settlement and lose
+    // the reply, so charge at most that much, which still blocks further sends.
+    count: Math.min(cents, config.capacity + config.maxReserved),
     reserve: true,
     config,
   });
