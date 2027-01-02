@@ -59,7 +59,7 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
       wrapStream: async ({ doStream }) => {
         const result = await doStream();
         const reader = result.stream.getReader();
-        const stream = new ReadableStream<StreamPart>({
+        const source = {
           async pull(controller) {
             try {
               const { done, value } = await reader.read();
@@ -75,7 +75,9 @@ export function meterModel(model: Parameters<typeof wrapLanguageModel>[0]["model
             }
           },
           cancel: (reason) => reader.cancel(reason),
-        });
+        } satisfies UnderlyingDefaultSource<StreamPart>;
+        // No read-ahead: an error discards parts that are still queued here.
+        const stream = new ReadableStream<StreamPart>(source, { highWaterMark: 0 });
         return { ...result, stream };
       },
     },

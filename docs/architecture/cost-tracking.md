@@ -291,7 +291,8 @@ estimates the request that was cut off: UTF-8 bytes / 4 of the system prompt, us
 prompt and received text, all priced as uncached. Hidden reasoning, tool calls and
 tool results of that request are not counted, so the recorded cost can be too low.
 A reply stopped before the provider starts responding records nothing, and the
-request that made a reply fail on its own is not estimated. The
+request that made a reply fail on its own is not estimated. After a failed write the
+current request still ends, for its usage, but no further one is sent. The
 chat action reads usage on every terminal exit path (success, cancel, fail,
 aborted-orphan) and the
 fail/cancel mutations persist whatever was returned, including partial cost
@@ -332,7 +333,7 @@ reservation by source id.
 **Stale chat recovery.** When a lease expires, the sweep fails the reply and
 releases its reservation without charging. A queued reply can no longer start, so
 that is final. A running reply may still have a live action: a Node action can run
-for 25 minutes and the lease lasts 10. If it reports usage later, the terminal
+for 25 minutes and the lease lasts 10. Its next poll then aborts the model. If it reports usage later, the terminal
 mutation keeps the failed status and text, and records only the cost.
 `userUsageEvents.by_sourceId` keeps that to one charge.
 

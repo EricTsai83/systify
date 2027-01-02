@@ -148,6 +148,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
   let pollHandle: ReturnType<typeof setTimeout> | undefined;
   let pollingStarted = false;
   let pollingStopped = false;
+  let hasFailed = false;
 
   const telemetry: ReplyStreamTelemetry = {
     hadTools: false,
@@ -213,16 +214,16 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
 
   /**
    * Usage of a reply whose stream ended without totals. Steps that finished are
-   * charged as the provider reported them. When we ended the reply, the step that
-   * was cut off is estimated from its prompt and received text, with the whole
-   * prompt priced as uncached. Hidden reasoning, tool calls and tool results of
-   * that step are not counted, so this can be lower than the real cost. A reply
-   * that failed on its own is not estimated.
+   * charged as the provider reported them. A step it never reported on, usually
+   * because we ended the reply, is estimated from its prompt and received text,
+   * with the whole prompt priced as uncached. Hidden reasoning, tool calls and tool
+   * results of that step are not counted, so this can be lower than the real cost.
+   * A reply that failed on its own is not estimated.
    */
   const readPartialUsage = (args: ConsumeReplyStreamArgs): GatewayUsage => {
     const { finished, openRequestText } = stream?.partialUsage() ?? {};
     const wasEnded = wasCancelled || generationAborted;
-    const estimatedText = wasEnded ? openRequestText : undefined;
+    const estimatedText = wasEnded || !hasFailed ? openRequestText : undefined;
     if (!finished && estimatedText === undefined) {
       return {};
     }
@@ -361,6 +362,11 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
               await checkCancellation();
               return undefined;
             }
+            if (hasFailed) {
+              // The reply fails anyway, so do not pay for more steps.
+              stream?.abort();
+              return undefined;
+            }
             await tryCheckCancellation();
             const remaining = SANDBOX_STEP_BUDGET - stepNumber;
             return {
@@ -391,6 +397,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         usage,
       };
     } catch (error) {
+      hasFailed = true;
       if (!generationAborted) {
         try {
           await flushReasoningIfNeeded({ force: true });

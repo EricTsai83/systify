@@ -772,6 +772,27 @@ describe("a reply failed by the stale sweep", () => {
     expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
   });
 
+  test("stops the model of an action that is still alive, and is charged once", async () => {
+    const turn = await queueTurn();
+    answerAfter(async (abortSignal) => {
+      await recoverAsStale(turn);
+      await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+    });
+    await turn.runAction();
+    const state = await turn.read();
+    // Estimated from "Done.", because an aborted request reports no usage.
+    expect(state.events).toMatchObject([{ outputTokens: 2 }]);
+    expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+    expect(state).toMatchObject({ message: { status: "failed" }, job: { status: "failed" }, reservedUsd: 0 });
+  });
+
+  test("is refunded when its message was deleted while queued and its action never ran", async () => {
+    const turn = await queueTurn();
+    await turn.t.run(async (ctx) => await ctx.db.delete(turn.args.assistantMessageId));
+    await recoverAsStale(turn);
+    await expectDeletedReplyRefunded(turn);
+  });
+
   test("is charged when its conversation is deleted before the action reports", async () => {
     const turn = await queueTurn();
     answerAfter(async () => {

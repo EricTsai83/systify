@@ -21,6 +21,7 @@ import {
   failRunningJob,
   failStaleActiveJob,
   isJobStaleAndRecoverable,
+  isTerminalJobStatus,
   markQueuedJobRunning,
   refreshRunningJobLease,
   updateRunningJobProgress,
@@ -804,8 +805,10 @@ export async function applyTerminalSettlement(
         // A queued reply never starts after this, so its reservation is simply
         // returned. A running one may still have a live action; if that reports
         // usage later, `settleLateReport` charges it.
-        if (message) {
-          await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(message._id));
+        // If the message was deleted, the stream row still names the reply.
+        const replyId = message?._id ?? stream?.assistantMessageId;
+        if (replyId) {
+          await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(replyId));
         }
         break;
       }
@@ -1416,6 +1419,10 @@ export const failAssistantReply = internalMutation({
  * negligible) and discourages callers from peeking at unrelated job state on
  * the cancel hot path.
  *
+ * `cancelled` covers every job that has ended: usually the user's Stop, but also
+ * the stale sweep failing a reply whose action is still alive. Nobody will see
+ * more output, and the terminal mutation keeps the status the job already has.
+ *
  * `jobMissing` also covers a reply whose message was deleted with its
  * conversation while the job row stayed: nobody can see the answer any more, so
  * the model must stop.
@@ -1440,7 +1447,7 @@ export const getJobCancellationStatus = internalQuery({
     }
     const messageMissing =
       args.assistantMessageId !== undefined && (await ctx.db.get(args.assistantMessageId)) === null;
-    return { cancelled: job.status === "cancelled", jobMissing: messageMissing };
+    return { cancelled: isTerminalJobStatus(job.status), jobMissing: messageMissing };
   },
 });
 

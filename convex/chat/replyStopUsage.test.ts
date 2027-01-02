@@ -578,6 +578,83 @@ describe("a reply that fails on its own", () => {
   );
 });
 
+test("no further request is sent once a write has failed, and the finished step is charged", async () => {
+  const t = createRateLimitedTestConvex();
+  let requests = 0;
+  mocks.model = new MockLanguageModelV3({
+    doStream: async ({ abortSignal }) => {
+      // Like `fetch`, which sends nothing for a signal that is already aborted.
+      abortSignal?.throwIfAborted();
+      requests += 1;
+      return { stream: simulateReadableStream({ chunks: toolStepParts }) };
+    },
+  });
+  const { consume, slotReleases } = await startController(
+    t,
+    // Long enough for the write to fail before the next request.
+    async () => await new Promise((resolve) => setTimeout(() => resolve("file contents"), 20)),
+    async (name) => {
+      if (name === "chat/streaming:markAssistantFirstContentAt") {
+        throw new Error("Lost connection");
+      }
+    },
+  );
+
+  const usage = { inputTokens: 400, outputTokens: 90, cachedInputTokens: 600 };
+  expect(await consume()).toMatchObject({ kind: "failed", errorMessage: "Lost connection", usage });
+  expect(requests).toBe(1);
+  expect(slotReleases()).toBe(1);
+});
+
+test("a completed reply whose usage the provider never reported is estimated", async () => {
+  const t = createRateLimitedTestConvex();
+  mocks.model = new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream<StreamPart>({
+        chunks: [
+          ...textParts(TEXT),
+          { type: "text-end", id: "1" },
+          {
+            type: "finish",
+            finishReason: { unified: "other", raw: undefined },
+            usage: {
+              inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+              outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+            },
+          },
+        ],
+      }),
+    }),
+  });
+  const { consume } = await startController(t, async () => "");
+  expect(await consume()).toMatchObject({
+    kind: "completed",
+    usage: { inputTokens: utf8Tokens("System promptUser prompt"), outputTokens: utf8Tokens(TEXT) },
+  });
+});
+
+test("a Stop that ends cleanly leaves no timer behind", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const t = createRateLimitedTestConvex();
+    mocks.model = new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => ({ stream: hangingStream(textParts(TEXT), abortSignal, async () => {}) }),
+    });
+    const { ids, controller, consume } = await startController(t, async () => "");
+    const timersBefore = vi.getTimerCount();
+    controller.startCancellationPolling();
+    const outcome = consume();
+    await vi.advanceTimersByTimeAsync(100);
+    await stop(t, ids.threadId);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await outcome).kind).toBe("cancelled");
+    controller.stopCancellationPolling();
+    expect(vi.getTimerCount()).toBe(timersBefore);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("usage reported while a slow write outlasts the time limit after Stop is kept", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {

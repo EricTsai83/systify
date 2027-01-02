@@ -507,6 +507,8 @@ export async function streamViaGateway(
   await acquireConcurrencyOrThrow(ctx, callCtx);
 
   const abortController = new AbortController();
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
+  let hasSettled = false;
   let notifyAbortTimedOut = () => {};
   const abortTimedOut = new Promise<void>((resolve) => {
     notifyAbortTimedOut = resolve;
@@ -588,6 +590,8 @@ export async function streamViaGateway(
     } finally {
       // MUST run regardless of whether the promise chain
       // resolved or rejected. Most common semaphore bug.
+      hasSettled = true;
+      clearTimeout(abortTimer);
       await releaseConcurrencyBestEffort(ctx, callCtx);
     }
   };
@@ -630,7 +634,9 @@ export async function streamViaGateway(
         return;
       }
       abortController.abort();
-      setTimeout(notifyAbortTimedOut, ABORT_SETTLE_TIMEOUT_MS);
+      if (!hasSettled) {
+        abortTimer = setTimeout(notifyAbortTimedOut, ABORT_SETTLE_TIMEOUT_MS);
+      }
     },
   };
 }
