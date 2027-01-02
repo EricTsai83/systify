@@ -33,6 +33,13 @@ import {
 
 const ASK_THREAD_MAX_ARTIFACT_CONTEXT = 20;
 
+/**
+ * When to check that a reply settled, counted from the send. By then its action is
+ * gone: the stale sweep closes a job that is still queued after about 15 minutes,
+ * Convex ends a Node action after 25, and its last lease runs 10 more.
+ */
+const ABANDONED_REPLY_CHECK_DELAY_MS = 60 * 60_000;
+
 type ViewerIdentity = {
   tokenIdentifier: string;
   email?: string | null;
@@ -284,6 +291,10 @@ async function insertChatTurn(
     feature: "chatReply",
     sandboxDailyCap: args.groundSandbox === true ? "precheckAndSettle" : "none",
     occurredAtMs: args.now,
+  });
+  await ctx.scheduler.runAfter(ABANDONED_REPLY_CHECK_DELAY_MS, internal.chat.streaming.settleAbandonedReply, {
+    assistantMessageId,
+    jobId,
   });
 
   const sandboxSessionId = await ensureSandboxSessionForTurn(ctx, {

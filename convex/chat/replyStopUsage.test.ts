@@ -330,7 +330,11 @@ const toolStepParts: StreamPart[] = [
 ];
 
 /** A running reply read by a real controller, counting concurrency slot releases. */
-async function startController(t: SystifyTestConvex, execute: () => Promise<string>) {
+async function startController(
+  t: SystifyTestConvex,
+  execute: () => Promise<string>,
+  beforeMutation: (name: string) => Promise<void> = async () => {},
+) {
   const ids = await seedReply(t);
   await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
     assistantMessageId: ids.assistantMessageId,
@@ -343,6 +347,7 @@ async function startController(t: SystifyTestConvex, execute: () => Promise<stri
       if (getFunctionName(ref) === "lib/rateLimit:releaseLlmConcurrency") {
         slotReleases += 1;
       }
+      await beforeMutation(getFunctionName(ref));
       return await t.mutation(ref, args);
     },
   } as unknown as ActionCtx;
@@ -415,9 +420,12 @@ describe("when the provider or a tool never answers", () => {
     expect(outcome.kind).toBe("cancelled");
     expect(saved.join("") + controller.getBufferedText()).toBe(text);
     expect(outcome.usage).toMatchObject(
-      hangs === "request"
-        ? {}
-        : { inputTokens: utf8Tokens("System promptUser prompt"), outputTokens: utf8Tokens(text) },
+      {
+        request: {},
+        stream: { inputTokens: utf8Tokens("System promptUser prompt"), outputTokens: utf8Tokens(text) },
+        // The request had finished, so its usage is exact even though the tool hangs.
+        tool: { inputTokens: 400, outputTokens: 90, cachedInputTokens: 600 },
+      }[hangs] ?? {},
     );
     expect(outcome.usage.costUsd === undefined).toBe(hangs === "request");
 
@@ -456,3 +464,182 @@ describe("when the provider or a tool never answers", () => {
     expect(slotReleases()).toBe(1);
   });
 });
+
+/** Streams `parts`, then drops the connection like a provider whose socket closed. */
+function droppedStream(parts: StreamPart[], beforeDrop: () => Promise<unknown> = async () => {}) {
+  let sent = false;
+  return new ReadableStream<StreamPart>({
+    async pull(controller) {
+      if (!sent) {
+        sent = true;
+        parts.forEach((part) => controller.enqueue(part));
+        return;
+      }
+      await beforeDrop();
+      controller.error(new TypeError("terminated"));
+    },
+  });
+}
+
+describe("a reply that fails on its own", () => {
+  test.each([
+    { name: "while it is being read", failWrite: false },
+    { name: "after a failed write ended the read", failWrite: true },
+  ])("settles at once when the connection drops mid-answer $name", async ({ failWrite }) => {
+    const t = createRateLimitedTestConvex();
+    let notifyWriteFailed = () => {};
+    const writeFailed = new Promise<void>((resolve) => {
+      notifyWriteFailed = resolve;
+    });
+    mocks.model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: droppedStream(textParts("Hello"), async () => {
+          if (failWrite) {
+            await writeFailed;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        }),
+      }),
+    });
+    const { consume, slotReleases } = await startController(
+      t,
+      async () => "",
+      async (name) => {
+        if (failWrite && name === "chat/streaming:markAssistantFirstContentAt") {
+          notifyWriteFailed();
+          throw new Error("Lost connection");
+        }
+      },
+    );
+
+    expect(await consume()).toMatchObject({
+      kind: "failed",
+      errorMessage: failWrite ? "Lost connection" : "terminated",
+      usage: {},
+    });
+    expect(slotReleases()).toBe(1);
+  });
+
+  test.each(["rejects the request", "drops the connection"])(
+    "is charged for its finished steps when the provider %s in the next one",
+    async (ending) => {
+      const t = createRateLimitedTestConvex();
+      let calls = 0;
+      mocks.model = new MockLanguageModelV3({
+        doStream: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return { stream: simulateReadableStream({ chunks: toolStepParts }) };
+          }
+          if (ending === "rejects the request") {
+            throw new Error("Overloaded");
+          }
+          return { stream: droppedStream(textParts("Hello")) };
+        },
+      });
+      const { consume, slotReleases } = await startController(t, async () => "file contents");
+
+      const outcome = await consume();
+
+      expect(outcome.kind).toBe("failed");
+      // The step that failed is not estimated.
+      expect(outcome.usage).toMatchObject({ inputTokens: 400, outputTokens: 90, cachedInputTokens: 600 });
+      expect(outcome.usage.costUsd).toBeCloseTo(
+        estimateCostUsd("openai", "gpt-5.5", { inputTokens: 400, outputTokens: 90, cachedInputTokens: 600 })!,
+        10,
+      );
+      expect(slotReleases()).toBe(1);
+    },
+  );
+});
+
+test("usage reported while a slow write outlasts the time limit after Stop is kept", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const t = createRateLimitedTestConvex();
+    let calls = 0;
+    mocks.model = new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => {
+        calls += 1;
+        const stream =
+          calls === 1
+            ? simulateReadableStream({ chunks: toolStepParts })
+            : hangingStream(textParts(TEXT), abortSignal, async () => {});
+        return { stream };
+      },
+    });
+    let slowWrites = 0;
+    const { ids, controller, consume } = await startController(
+      t,
+      async () => "file contents",
+      async (name) => {
+        if (name === "chat/streaming:appendAssistantToolCallEvent" && (slowWrites += 1) === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 30_000));
+        }
+      },
+    );
+    controller.startCancellationPolling();
+    const outcomePromise = consume();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(calls).toBe(2);
+    await stop(t, ids.threadId);
+    await vi.advanceTimersByTimeAsync(40_000);
+    controller.stopCancellationPolling();
+    expect((await outcomePromise).usage).toMatchObject({
+      inputTokens: 400 + utf8Tokens("System promptUser prompt"),
+      outputTokens: 90 + utf8Tokens(TEXT),
+      cachedInputTokens: 600,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["stopped", "dropped"] as const)(
+  "parallel tools that return after the provider stream broke (%s) leave no unhandled rejection",
+  async (ending) => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const t = createRateLimitedTestConvex();
+      const returnTools: Array<(value: string) => void> = [];
+      let bothRunning = () => {};
+      const toolsRunning = new Promise<void>((resolve) => {
+        bothRunning = resolve;
+      });
+      const calls: StreamPart[] = ["a", "b"].map((toolCallId) => ({
+        type: "tool-call",
+        toolCallId,
+        toolName: "read",
+        input: "{}",
+      }));
+      mocks.model = new MockLanguageModelV3({
+        doStream: async ({ abortSignal }) => ({
+          stream:
+            ending === "stopped"
+              ? hangingStream([...textParts("Hi"), ...calls], abortSignal, async () => await stop(t, ids.threadId))
+              : droppedStream([...textParts("Hi"), ...calls], () => toolsRunning),
+        }),
+      });
+      const { ids, controller, consume } = await startController(t, async () => {
+        return await new Promise<string>((resolve) => {
+          if (returnTools.push(resolve) === 2) {
+            bothRunning();
+          }
+        });
+      });
+      controller.startCancellationPolling();
+      expect((await consume()).kind).toBe(ending === "stopped" ? "cancelled" : "failed");
+      controller.stopCancellationPolling();
+
+      expect(returnTools).toHaveLength(2);
+      for (const returnTool of returnTools) {
+        returnTool("late result");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  },
+);

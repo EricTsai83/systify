@@ -272,6 +272,7 @@ function buildOkGenerateResult(text = "ok") {
 function buildRejectingStreamResult(error: Error) {
   return {
     fullStream: (async function* () {})(),
+    consumeStream: async () => {},
     text: Promise.reject(error),
     totalUsage: Promise.reject(error),
     providerMetadata: Promise.reject(error),
@@ -462,6 +463,22 @@ describe("streamViaGateway — settlement rejection handling", () => {
   afterEach(() => {
     delete process.env.LLM_CONCURRENT_CALLS_PER_USER;
     delete process.env.LLM_REQUESTS_PER_USER_PER_MINUTE;
+  });
+
+  test("releases the concurrency slot when the model cannot be created", async () => {
+    const t = createTestHarness();
+    const open = async () =>
+      await t.action(async (ctx) => {
+        await streamViaGateway(ctx, buildCallCtx({ feature: "chat" }), { system: "s", prompt: "p" });
+      });
+    openaiFactory.mockImplementationOnce(() => {
+      throw new Error("Missing API key");
+    });
+    await expect(open()).rejects.toThrow("Missing API key");
+
+    // Only one slot exists, so this fails if the first call kept it.
+    vi.mocked(streamText).mockReturnValueOnce(buildRejectingStreamResult(new Error("Stream failed.")));
+    await open();
   });
 
   test("unused final projections do not escape as unhandled rejections when settlement fails", async () => {

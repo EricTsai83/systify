@@ -479,6 +479,17 @@ describe("a reply whose conversation is deleted still settles its reservation", 
     },
   );
 
+  test("aborts the model when only the conversation is deleted", async () => {
+    const turn = await queueTurn();
+    answerAfter(async (abortSignal) => {
+      await turn.deleteThread();
+      await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+    });
+    await turn.runAction();
+    expect((await turn.read()).job?.status).toBe("failed");
+    await expectDeletedReplyChargedOnce(turn, { outputTokens: 2 });
+  });
+
   test("charged when the first attempt to settle the usage fails", async () => {
     const turn = await queueTurn();
     const { assistantMessageId, jobId } = turn.args;
@@ -668,6 +679,12 @@ async function startReply(turn: Turn) {
   await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, { assistantMessageId, jobId });
 }
 
+/** Runs the check scheduled at send time, as if that time had passed. */
+async function runScheduledCheck(turn: Turn) {
+  const { assistantMessageId, jobId } = turn.args;
+  await turn.t.mutation(internal.chat.streaming.settleAbandonedReply, { assistantMessageId, jobId });
+}
+
 /** Text the user can already see, saved by an action that then dies. */
 async function streamText(turn: Turn, delta: string) {
   const { assistantMessageId, jobId } = turn.args;
@@ -769,24 +786,35 @@ describe("a reply failed by the stale sweep", () => {
   });
 });
 
-describe("a reply whose action died is settled by the check scheduled when it started", () => {
-  const runScheduledCheck = async (turn: Turn) => {
-    const { assistantMessageId, jobId } = turn.args;
-    await turn.t.mutation(internal.chat.streaming.settleAbandonedReply, { assistantMessageId, jobId });
-  };
-
-  test("the check is scheduled after the action can no longer be alive", async () => {
-    const turn = await queueTurn();
-    await startReply(turn);
-    const checks = await turn.t.run(async (ctx) => {
+describe("a reply whose action died is settled by the check scheduled when it was sent", () => {
+  const readChecks = async (turn: Turn) =>
+    await turn.t.run(async (ctx) => {
       const scheduled = await ctx.db.system.query("_scheduled_functions").take(20);
       return scheduled.filter((entry) => entry.name.includes("settleAbandonedReply"));
     });
+
+  test("the check is scheduled with the reservation, for when the action can no longer be alive", async () => {
+    const turn = await queueTurn();
+    const checks = await readChecks(turn);
     const { assistantMessageId, jobId } = turn.args;
     expect(checks).toHaveLength(1);
     expect(checks[0].args).toEqual([{ assistantMessageId, jobId }]);
-    expect(checks[0].scheduledTime - Date.now()).toBeGreaterThan(25 * 60_000 + CHAT_JOB_LEASE_MS);
+    // Queued until the next sweep after its lease, then run to Convex's limit, then the last lease it renewed.
+    const longestLife = CHAT_JOB_LEASE_MS + 5 * 60_000 + 25 * 60_000 + CHAT_JOB_LEASE_MS;
+    expect(checks[0].scheduledTime - Date.now()).toBeGreaterThan(longestLife);
   });
+
+  test.each(["thread", "single-turn", "repository"] as const)(
+    "never started and deleted (%s): releases the reservation",
+    async (deleted) => {
+      const turn = await queueTurn({ attachRepository: deleted === "repository" });
+      await { "thread": turn.deleteThread, "single-turn": turn.enableSingleTurn, "repository": turn.deleteRepository }[
+        deleted
+      ]();
+      await runScheduledCheck(turn);
+      await expectDeletedReplyRefunded(turn);
+    },
+  );
 
   test("stopped: keeps the visible text and releases the reservation", async () => {
     const turn = await queueTurn();
@@ -840,7 +868,7 @@ describe("a reply whose action died is settled by the check scheduled when it st
       const settled = await turn.read();
       expect(settled.events).toHaveLength(1);
       await runScheduledCheck(turn);
-      expect(await turn.read()).toEqual(settled);
+      expect(await turn.read()).toMatchObject({ ...settled, job: { status: settled.job?.status } });
     },
   );
 });
@@ -946,8 +974,7 @@ describe("a final settlement that fails", () => {
       runWithFailingSettlement(turn, "markAssistantReplyCancelled", { failures: Infinity, committed: false }),
     ).rejects.toThrow("Lost connection");
     expect((await turn.read()).reservation).toBe("reserved");
-    const { assistantMessageId, jobId } = turn.args;
-    await turn.t.mutation(internal.chat.streaming.settleAbandonedReply, { assistantMessageId, jobId });
+    await runScheduledCheck(turn);
     expect(await turn.read()).toMatchObject({ ...RELEASED, message: { status: "cancelled" } });
   });
 });

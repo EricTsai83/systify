@@ -118,6 +118,11 @@ all four `final*` promises, so any of them resolving means the slot has already 
 After `abort()`, settlement and `fullStream` have five seconds to end on their own
 (`ABORT_SETTLE_TIMEOUT_MS`). A provider that ignores the abort or a tool that never returns
 is then given up on: `fullStream` ends, the `final*` promises reject, and the slot is released.
+A connection that breaks mid-answer rejects them at once, because the AI SDK never would.
+
+`partialUsage()` covers those cases. `convex/lib/streamMeter.ts` wraps the model and records
+each request's usage as the provider reports it, independent of the SDK's totals, which an
+abort or a failure drops.
 
 Streaming is intentionally NOT wrapped in `withLlmRetry` — retry on a streaming call would
 require buffering and replaying the prompt; the chat / System Design call sites surface

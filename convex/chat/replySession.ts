@@ -182,10 +182,10 @@ const SETTLEMENT_RETRY_DELAYS_MS = [500, 2_000];
  *
  * Convex already retries `runMutation` from a Node action when the connection
  * fails, without running it twice. This covers what it does not: an error thrown
- * by the mutation itself, such as a write conflict, and an outage longer than its
- * own retries. A failed attempt may still have committed, so every settlement
- * mutation must leave an already settled reply as it is. If all attempts fail,
- * the stale sweep or `settleAbandonedReply` takes over.
+ * by the mutation itself, and an outage longer than its own retries. A failed
+ * attempt may still have committed, so every settlement mutation must leave an
+ * already settled reply as it is. If nothing can be written, the stale sweep or
+ * `settleAbandonedReply` takes over.
  */
 async function retrySettlement<T>(write: () => Promise<T>): Promise<T> {
   for (const delayMs of SETTLEMENT_RETRY_DELAYS_MS) {

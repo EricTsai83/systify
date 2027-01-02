@@ -1,6 +1,5 @@
 import { v, type Infer } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
-import { internal } from "../_generated/api";
 import { type MutationCtx, internalMutation, internalQuery, query } from "../_generated/server";
 import { artifactKindValidator } from "../schema";
 import { loadOwnedDoc } from "../lib/ownedDocs";
@@ -44,13 +43,6 @@ import {
 } from "./toolCallEventStore";
 import { recordThreadActivityInHistory } from "./historyState";
 import { loadActiveOwnedThread } from "./threadAccess";
-
-/**
- * When to check on a reply whose action may have died without settling: after the
- * 25 minutes Convex lets a Node action run, and after the last lease it could
- * have renewed.
- */
-const ABANDONED_REPLY_CHECK_DELAY_MS = 26 * 60_000 + CHAT_JOB_LEASE_MS;
 
 const STALE_CHAT_JOB_ERROR_MESSAGE =
   "This reply stopped before it could finish. Try sending your message again. If it keeps happening, choose another model or check the provider configuration.";
@@ -942,6 +934,17 @@ export const getMessageToolCallEvents = query({
   },
 });
 
+/**
+ * Whether this is the first event of a new half-lease period, counted from the
+ * start of the stream. Renewing once in each period keeps the lease alive without
+ * patching the job for every chunk. Time since the last event would not do:
+ * steady text never leaves a gap, so its lease would run out mid-answer.
+ */
+function isLeaseRefreshDue(stream: Doc<"messageStreams">, now: number): boolean {
+  const period = (time: number) => Math.floor((time - stream.startedAt) / (CHAT_JOB_LEASE_MS / 2));
+  return period(now) > period(stream.lastAppendedAt);
+}
+
 export const markAssistantReplyRunning = internalMutation({
   args: {
     assistantMessageId: v.id("messages"),
@@ -980,10 +983,6 @@ export const markAssistantReplyRunning = internalMutation({
 
     await ctx.db.patch(args.assistantMessageId, {
       status: "streaming",
-    });
-    await ctx.scheduler.runAfter(ABANDONED_REPLY_CHECK_DELAY_MS, internal.chat.streaming.settleAbandonedReply, {
-      assistantMessageId: args.assistantMessageId,
-      jobId: args.jobId,
     });
     return { started: true as const };
   },
@@ -1046,17 +1045,8 @@ export const appendAssistantStreamChunk = internalMutation({
       lastAppendedAt: now,
     });
 
-    // Refresh job lease so long streams don't get marked stale by
-    // recoverStaleChatJob mid-flight. We piggy-back the previous
-    // `stream.lastAppendedAt` (which is updated in lockstep with the lease in
-    // markAssistantReplyRunning and on each successful append) as a free
-    // proxy for "when did we last refresh the lease?". If less than half a
-    // lease window has passed we skip the write — at the per-flush cadence
-    // (~once per STREAM_FLUSH_THRESHOLD chars) this saves one job patch per
-    // chunk for the typical sub-minute reply while still guaranteeing the
-    // lease is renewed well before it expires on long-running streams.
-    const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-    if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+    // Keep a long stream from being marked stale by `recoverStaleChatJob`.
+    if (isLeaseRefreshDue(stream, now)) {
       await refreshRunningJobLease(ctx, {
         jobId: args.jobId,
         expectedKind: "chat",
@@ -1096,16 +1086,12 @@ export const markAssistantFirstContentAt = internalMutation({
  * sequence ordering across multiple writers, and the volume never
  * justifies the per-row overhead of a sibling table.
  *
- * Side-effect: refreshes the chat job lease using the same half-window
- * heuristic `appendAssistantToolCallEvent` applies. Reasoning-heavy
+ * Side-effect: refreshes the chat job lease, as text and tool events do
+ * (`isLeaseRefreshDue`). Reasoning-heavy
  * replies can spend 5+ minutes thinking before any text or tool event
  * fires; without this refresh a long reasoning trace would let the
  * initial 10-minute lease expire and `recoverStaleChatJob` would mark a
- * healthy in-flight job stale. We adopt the tool-event pattern
- * (`lastAppendedAt` only advances on successful lease refresh) rather
- * than the text-chunk pattern (`lastAppendedAt` always advances) so the
- * marker tracks actual refresh times — a subsequent text flush still
- * sees the correct staleness window and refreshes when needed.
+ * healthy in-flight job stale.
  *
  * Defensive against late events on a stream that has already finalized
  * (the message can race ahead of in-flight `runMutation` calls): a
@@ -1155,8 +1141,7 @@ export const appendAssistantReasoningDelta = internalMutation({
     });
 
     const now = Date.now();
-    const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-    if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+    if (isLeaseRefreshDue(stream, now)) {
       const refreshedJob = await refreshRunningJobLease(ctx, {
         jobId: args.jobId,
         expectedKind: "chat",
@@ -1299,16 +1284,12 @@ export const appendAssistantToolCallEvent = internalMutation({
       occurredAt: args.occurredAt,
     });
 
-    // Lease refresh, mirroring `appendAssistantStreamChunk`. We bump
-    // `messageStreams.lastAppendedAt` alongside the lease so the half-window
-    // heuristic stays consistent across both event types — without that,
-    // a tool-call burst followed immediately by stream chunks could refresh
-    // the lease twice in the same window.
+    // Lease refresh, as in `appendAssistantStreamChunk`. `lastAppendedAt` moves
+    // with the lease so one period does not renew it twice.
     const stream = await getMessageStreamByAssistantMessageId(ctx, args.assistantMessageId);
     if (stream) {
       const now = Date.now();
-      const leaseRefreshDeadline = now - Math.floor(CHAT_JOB_LEASE_MS / 2);
-      if (stream.lastAppendedAt <= leaseRefreshDeadline) {
+      if (isLeaseRefreshDue(stream, now)) {
         const refreshedJob = await refreshRunningJobLease(ctx, {
           jobId: args.jobId,
           expectedKind: "chat",
@@ -1425,7 +1406,7 @@ export const failAssistantReply = internalMutation({
  * Minimal, hot-path query the generation action polls to discover
  * whether the user has requested cancellation of the in-flight reply.
  *
- * Kept as a tiny `internalQuery` (a single `ctx.db.get` and three field reads)
+ * Kept as a tiny `internalQuery` (two `ctx.db.get` calls)
  * rather than reusing a fatter `getJob` query because it runs every
  * `CANCELLATION_POLL_INTERVAL_MS` while the LLM streams — a typical 30 s
  * sandbox-mode reply will issue ~30 of these. Returning `{ cancelled,
@@ -1434,16 +1415,21 @@ export const failAssistantReply = internalMutation({
  * negligible) and discourages callers from peeking at unrelated job state on
  * the cancel hot path.
  *
+ * `jobMissing` also covers a reply whose message was deleted with its
+ * conversation while the job row stayed: nobody can see the answer any more, so
+ * the model must stop.
+ *
  * `jobMissing` is exposed (rather than treated as a silent `cancelled = true`)
  * so the action can distinguish "user explicitly cancelled" — which means
  * `cancelInFlightReply` already wrote the `cancelled` status to the assistant
- * message and the action just needs to bow out — from "job row was deleted by
- * a concurrent repo cascade", where no row is left to patch and the action
+ * message and the action just needs to bow out — from "the reply was deleted by
+ * a concurrent cascade", where no row is left to patch and the action
  * settles the usage through `settleOrphanedReplyUsage`.
  */
 export const getJobCancellationStatus = internalQuery({
   args: {
     jobId: v.id("jobs"),
+    assistantMessageId: v.optional(v.id("messages")),
   },
   returns: jobCancellationStatusValidator,
   handler: async (ctx, args): Promise<{ cancelled: boolean; jobMissing: boolean }> => {
@@ -1451,10 +1437,9 @@ export const getJobCancellationStatus = internalQuery({
     if (!job) {
       return { cancelled: false, jobMissing: true };
     }
-    return {
-      cancelled: job.status === "cancelled",
-      jobMissing: false,
-    };
+    const messageMissing =
+      args.assistantMessageId !== undefined && (await ctx.db.get(args.assistantMessageId)) === null;
+    return { cancelled: job.status === "cancelled", jobMissing: messageMissing };
   },
 });
 
@@ -1575,6 +1560,13 @@ export const settleOrphanedReplyUsage = internalMutation({
     } else {
       await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(assistantMessageId));
     }
+    // Only the message may be gone, and nothing else would end the job.
+    await failRunningJob(ctx, {
+      jobId,
+      expectedKind: "chat",
+      completedAt: Date.now(),
+      errorMessage: "The conversation was deleted before the reply finished.",
+    });
     return null;
   },
 });
@@ -1607,9 +1599,9 @@ export const recoverStaleChatJob = internalMutation({
 });
 
 /**
- * Settle a reply whose action died without doing so. Scheduled when the reply
- * starts, for a time when the action can no longer be alive, and a no-op for a
- * reply that settled.
+ * Settle a reply whose action died, or never ran. Scheduled with the reservation,
+ * for a time when the action can no longer be alive, and a no-op for a reply that
+ * settled.
  *
  * The stale sweep only finds active jobs that still have their message. A reply
  * that was stopped, or whose conversation or repository was deleted, would

@@ -77,6 +77,7 @@ import { getCatalogEntry, isSupportedReasoningEffort } from "./llmCatalog";
 import type { LlmProvider, NormalizedUsage } from "./llmProvider";
 import { estimateCostUsd } from "./llmPricing";
 import { emitMetric, logWarn } from "./observability";
+import { meterModel, type PartialStreamUsage } from "./streamMeter";
 import { withLlmRetry } from "./withLlmRetry";
 
 /**
@@ -177,6 +178,11 @@ export interface LlmStreamResult {
   finalUsage: Promise<NormalizedUsage>;
   /** Settles with cost USD (undefined when pricing missed). */
   finalCostUsd: Promise<number | undefined>;
+  /**
+   * What the provider has reported so far, for a stream that ended without totals:
+   * an abort or a failure drops them, even for steps that finished.
+   */
+  partialUsage: () => PartialStreamUsage;
   /** Settles with the step trace. */
   finalSteps: Promise<StepResult<ToolSet>[]>;
   /**
@@ -501,9 +507,9 @@ export async function streamViaGateway(
   await acquireConcurrencyOrThrow(ctx, callCtx);
 
   const abortController = new AbortController();
-  let giveUp = () => {};
+  let notifyAbortTimedOut = () => {};
   const abortTimedOut = new Promise<void>((resolve) => {
-    giveUp = resolve;
+    notifyAbortTimedOut = resolve;
   });
   // streamText is synchronous — returns the StreamTextResult
   // immediately; the stream itself is consumed via the
@@ -512,12 +518,14 @@ export async function streamViaGateway(
   // and replaying the prompt; the chat / system-design call sites
   // surface stream errors directly to the user / job recorder.
   let sdkResult: StreamTextResult<ToolSet, never>;
+  let meter: ReturnType<typeof meterModel>;
   try {
+    meter = meterModel(getSdkModel(callCtx.provider, callCtx.modelName));
     sdkResult = streamText({
-      model: getSdkModel(callCtx.provider, callCtx.modelName),
+      model: meter.model,
       system: args.system,
       prompt: args.prompt,
-      ...(args.tools ? { tools: args.tools } : {}),
+      ...(args.tools ? { tools: meter.guardTools(args.tools) } : {}),
       ...(args.stopWhen ? { stopWhen: args.stopWhen } : {}),
       ...(args.prepareStep ? { prepareStep: args.prepareStep } : {}),
       providerOptions: buildProviderOptions(callCtx.provider, callCtx.modelName, args),
@@ -551,8 +559,11 @@ export async function streamViaGateway(
     try {
       const [text, sdkUsage, providerMetadata, steps] = await Promise.race([
         Promise.all([sdkResult.text, sdkResult.totalUsage, sdkResult.providerMetadata, sdkResult.steps]),
-        abortTimedOut.then(() => {
-          throw new Error("The model stream did not end after it was aborted.");
+        // The SDK never settles its totals when the stream breaks off, or while a
+        // provider or tool ignores an abort.
+        new Promise<never>((_resolve, reject) => {
+          void sdkResult.consumeStream({ onError: reject });
+          void abortTimedOut.then(() => reject(new Error("The model stream did not end after it was aborted.")));
         }),
       ]);
       const usage = normalizeUsage(callCtx.provider, sdkUsage, providerMetadata);
@@ -612,13 +623,14 @@ export async function streamViaGateway(
     finalText,
     finalUsage,
     finalCostUsd,
+    partialUsage: meter.usage,
     finalSteps,
     abort: () => {
       if (abortController.signal.aborted) {
         return;
       }
       abortController.abort();
-      setTimeout(giveUp, ABORT_SETTLE_TIMEOUT_MS);
+      setTimeout(notifyAbortTimedOut, ABORT_SETTLE_TIMEOUT_MS);
     },
   };
 }
