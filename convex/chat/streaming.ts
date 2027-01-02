@@ -462,7 +462,7 @@ async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome
  * callers ignore the result; the cancellation mutation uses it to gate
  * the success-side info log.
  */
-async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome: TerminalOutcome): Promise<boolean> {
+export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome: TerminalOutcome): Promise<boolean> {
   const now = Date.now();
   const outcome = await resolveTerminalOutcome(ctx, reportedOutcome);
   const mutationLabel = MUTATION_LABEL_BY_KIND[outcome.kind];
