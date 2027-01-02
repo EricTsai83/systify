@@ -29,7 +29,9 @@
  *
  * Why no lease check: the spec calls this out explicitly — the owner is
  * cancelling their own reply, so there is no concurrent-writer hazard the
- * lease would protect against. We still take the per-thread ownership check
+ * lease would protect against. An expired reply does not block a new send, so
+ * a thread can hold several active jobs; Stop takes the newest, which is the
+ * reply on screen. We still take the per-thread ownership check
  * via `requireOwnedDoc` so a different identity can't poke at someone
  * else's stream.
  */
@@ -41,6 +43,12 @@ import { cancelActiveJob } from "../lib/jobs";
 import { logInfo } from "../lib/observability";
 import { isLeaseActive } from "../lib/rateLimit";
 import { applyTerminalSettlement } from "./streaming";
+
+/**
+ * Active chat jobs read per status. More than one exists only when earlier
+ * replies lost their lease and the stale sweep has not failed them yet.
+ */
+const ACTIVE_JOB_SCAN_LIMIT = 10;
 
 export const cancelInFlightReply = mutation({
   args: {
@@ -62,25 +70,24 @@ export const cancelInFlightReply = mutation({
 
     const now = Date.now();
 
-    // Active chat job lookup mirrors `chat/send.ts:getActiveChatJobForThread`,
-    // but intentionally skips the lease predicate: owners may cancel their own
-    // stale-looking reply even when the worker has stopped refreshing its lease.
-    const runningJob = await ctx.db
-      .query("jobs")
-      .withIndex("by_threadId_and_kind_and_status_and_leaseExpiresAt", (q) =>
-        q.eq("threadId", args.threadId).eq("kind", "chat").eq("status", "running"),
+    // Unlike the send guard, this skips the lease predicate: owners may cancel
+    // their own stale-looking reply even when the worker has stopped refreshing
+    // its lease. Neither status nor lease tells which reply is newest (an old
+    // action can wake up and renew its lease), so compare creation times.
+    const activeJobs = (
+      await Promise.all(
+        (["running", "queued"] as const).map((status) =>
+          ctx.db
+            .query("jobs")
+            .withIndex("by_threadId_and_kind_and_status_and_leaseExpiresAt", (q) =>
+              q.eq("threadId", args.threadId).eq("kind", "chat").eq("status", status),
+            )
+            .order("desc")
+            .take(ACTIVE_JOB_SCAN_LIMIT),
+        ),
       )
-      .order("desc")
-      .first();
-    const queuedJob = await ctx.db
-      .query("jobs")
-      .withIndex("by_threadId_and_kind_and_status_and_leaseExpiresAt", (q) =>
-        q.eq("threadId", args.threadId).eq("kind", "chat").eq("status", "queued"),
-      )
-      .order("desc")
-      .first();
-
-    const activeJob = runningJob ?? queuedJob;
+    ).flat();
+    const activeJob = activeJobs.sort((a, b) => b._creationTime - a._creationTime)[0];
 
     if (!activeJob) {
       // No-op race: the user clicked Stop just as the reply finalized (or
@@ -140,7 +147,8 @@ export const cancelInFlightReply = mutation({
     // only starts a job that is still queued, so the model can no longer be
     // called. Release the budget reservation and the stream here. Once the job
     // is running the model may already be spending, so only the action, which
-    // knows the usage, may settle it.
+    // knows the usage, may settle it. If the message is already gone, the
+    // scheduled `markAssistantReplyRunning` releases the reservation instead.
     if (activeJob.status === "queued" && assistantMessage) {
       await applyTerminalSettlement(ctx, {
         kind: "cancelled",

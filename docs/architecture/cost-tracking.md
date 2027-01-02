@@ -292,7 +292,19 @@ partial cost too — better partial-pretty-good than none-at-all.
 **Stop before the model starts.** The whole reservation is released:
 `cancelInFlightReply` settles a job that is still queued, and the action settles
 one that is already running. A running job is never settled by the Stop mutation
-itself, because the model may already be spending.
+itself, because the model may already be spending. The action checks for a Stop
+once a second, and once more right before the first model request. A Stop that
+commits after that last check has read the job can still let the request out; the
+next poll aborts it.
+
+**Conversation deleted before its reply settles.** Deleting never refunds,
+because the model may already be spending. The action settles when it ends, as
+usual: real usage if the gateway reported any, otherwise a release. The assistant
+message names whom to charge. When it or its job is gone, the terminal mutation
+answers `orphaned` and the action settles through `settleOrphanedReplyUsage` with
+the owner it read earlier. A reply whose message or job disappears while it is
+still queued never starts the model, and `markAssistantReplyRunning` releases its
+reservation by source id.
 
 **Stale chat recovery.** Stale-recovery in `convex/chat/streaming.ts:626-645`
 deliberately does NOT settle cost. The action that stalled never reached the

@@ -230,10 +230,7 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     }
   };
 
-  const runPollTick = async (): Promise<void> => {
-    if (pollingStopped) {
-      return;
-    }
+  const checkCancellation = async (): Promise<void> => {
     try {
       const status = await ctx.runQuery(internal.chat.streaming.getJobCancellationStatus, {
         jobId: controllerArgs.jobId,
@@ -245,13 +242,9 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         wasCancelled = true;
         cancellationReason = "Cancelled by user.";
         stream?.abort();
-        return;
-      }
-      if (status.jobMissing) {
+      } else if (status.jobMissing) {
         generationAborted = true;
-        pollingStopped = true;
         stream?.abort();
-        return;
       }
     } catch (error) {
       logWarn("chat", "cancellation_poll_failed", {
@@ -260,7 +253,16 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    schedulePoll();
+  };
+
+  const runPollTick = async (): Promise<void> => {
+    if (pollingStopped) {
+      return;
+    }
+    await checkCancellation();
+    if (!wasCancelled && !generationAborted) {
+      schedulePoll();
+    }
   };
 
   const schedulePoll = (): void => {
@@ -298,17 +300,21 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           tools: args.sandboxTools,
           stopWhen: stepCountIs(SANDBOX_STEP_BUDGET),
           reasoningEffort: args.modelChoice.reasoningEffort,
-          prepareStep: args.sandboxTools
-            ? ({ stepNumber }) => {
-                if (stepNumber === 0) {
-                  return undefined;
-                }
-                const remaining = SANDBOX_STEP_BUDGET - stepNumber;
-                return {
-                  system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,
-                };
-              }
-            : undefined,
+          prepareStep: async ({ stepNumber }) => {
+            if (stepNumber === 0) {
+              // The SDK awaits this right before the first request, so a Stop
+              // since the last poll aborts it unsent. This costs one small query
+              // per reply. A Stop that commits after the query has read the job
+              // still lets the request out; the poll then aborts it. Later steps
+              // rely on the poll alone: the reply has already spent by then.
+              await checkCancellation();
+              return undefined;
+            }
+            const remaining = SANDBOX_STEP_BUDGET - stepNumber;
+            return {
+              system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,
+            };
+          },
         },
       );
 

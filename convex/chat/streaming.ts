@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import { type MutationCtx, internalMutation, internalQuery, query } from "../_generated/server";
 import { artifactKindValidator } from "../schema";
@@ -8,7 +8,7 @@ import { jobCancellationStatusValidator, startedResultValidator } from "../lib/f
 import { costUsdToCents } from "../lib/llmPricing";
 import { logInfo, logWarn } from "../lib/observability";
 import { buildUsageSourceId } from "../lib/usageAccounting";
-import { settleUsageLifecycleInMutation } from "../lib/usageAccountingMutations";
+import { releaseUsageReservationInMutation, settleUsageLifecycleInMutation } from "../lib/usageAccountingMutations";
 import {
   MAX_LIVE_REASONING_CHARS,
   MAX_TOOL_CALL_EVENTS_PER_MESSAGE,
@@ -100,6 +100,14 @@ async function foldAndDrainToolCallEvents(
   return folded.length > 0 ? folded : undefined;
 }
 
+/** Who a reply's usage is charged to. */
+const replyPayerValidator = v.object({
+  ownerTokenIdentifier: v.string(),
+  groundSandbox: v.boolean(),
+  repositoryId: v.union(v.id("repositories"), v.null()),
+});
+export type ReplyPayer = Infer<typeof replyPayerValidator>;
+
 /**
  * Settle chat reply usage into the durable user ledger and, for sandbox
  * grounded replies only, the sandbox daily cost cap.
@@ -108,22 +116,18 @@ async function settleChatReplyUsage(
   ctx: MutationCtx,
   args: {
     jobId: Id<"jobs">;
-    assistantMessage: Doc<"messages"> | null;
+    assistantMessageId: Id<"messages">;
+    payer: ReplyPayer;
     occurredAtMs: number;
     usage: TerminalUsage | undefined;
   },
 ): Promise<void> {
-  if (!args.assistantMessage) {
-    return;
-  }
-
-  const isSandboxReply = args.assistantMessage.groundSandbox === true;
-  const thread = isSandboxReply ? await ctx.db.get(args.assistantMessage.threadId) : null;
-  const repositoryId = isSandboxReply ? (thread?.repositoryId ?? null) : null;
+  const { ownerTokenIdentifier, groundSandbox: isSandboxReply } = args.payer;
+  const repositoryId = isSandboxReply ? args.payer.repositoryId : null;
 
   const settlement = await settleUsageLifecycleInMutation(ctx, {
-    sourceId: buildUsageSourceId.chatReply(args.assistantMessage._id),
-    ownerTokenIdentifier: args.assistantMessage.ownerTokenIdentifier,
+    sourceId: buildUsageSourceId.chatReply(args.assistantMessageId),
+    ownerTokenIdentifier,
     repositoryId,
     feature: "chatReply",
     sandboxDailyCap: isSandboxReply ? "settleOnly" : "none",
@@ -143,8 +147,8 @@ async function settleChatReplyUsage(
 
   logInfo("chat", "sandbox_cost_settled", {
     jobId: args.jobId,
-    assistantMessageId: args.assistantMessage._id,
-    ownerTokenIdentifier: args.assistantMessage.ownerTokenIdentifier,
+    assistantMessageId: args.assistantMessageId,
+    ownerTokenIdentifier,
     repositoryId,
     cents: settlement.settledCents,
   });
@@ -397,11 +401,10 @@ function joinStreamedText(persisted: string, tail: { finalDelta?: string; flushe
  * action still reports `completed` / `failed`. Treating that as a no-op would
  * delete the stream, and with it the only copy of the text the user was reading.
  */
-async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome): Promise<TerminalOutcome> {
+function resolveTerminalOutcome(job: Doc<"jobs"> | null, outcome: TerminalOutcome): TerminalOutcome {
   if (outcome.kind !== "completed" && outcome.kind !== "failed") {
     return outcome;
   }
-  const job = await ctx.db.get(outcome.jobId);
   if (job?.status !== "cancelled") {
     return outcome;
   }
@@ -415,6 +418,16 @@ async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome
     usage: outcome.usage,
   };
 }
+
+/**
+ * What {@link applyTerminalSettlement} did:
+ *
+ *   - `applied`  — the terminal transition took effect.
+ *   - `skipped`  — the job was already in an incompatible terminal state.
+ *   - `orphaned` — the message or job was deleted, so the usage is NOT settled.
+ *                  The action must follow up with `settleOrphanedReplyUsage`.
+ */
+type TerminalSettlementResult = "applied" | "skipped" | "orphaned";
 
 /**
  * Single seam for the four terminal-state transitions an assistant reply
@@ -434,7 +447,7 @@ async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome
  *   1. **Idempotency vs already-terminal jobs.** A late `finalize` after
  *      the same job already failed must leave the failed state intact:
  *      the per-kind job transition returns null → the helper returns
- *      `false` before patching the message. The exception is a job the
+ *      `skipped` before patching the message. The exception is a job the
  *      user cancelled moments earlier, which is settled as `cancelled`
  *      (see {@link resolveTerminalOutcome}). The `cancelled` path further
  *      distinguishes "job is in a different terminal state" (return
@@ -456,15 +469,16 @@ async function resolveTerminalOutcome(ctx: MutationCtx, outcome: TerminalOutcome
  *      against future refactors that might wrap individual writes in
  *      try/catch.
  *
- * Returns `true` when the helper applied a terminal transition (the
- * caller's logical operation took effect), `false` when it short-circuited
- * because the job was already in an incompatible terminal state. Most
- * callers ignore the result; the cancellation mutation uses it to gate
- * the success-side info log.
+ * The action-driven mutations hand the result back to the action, which only
+ * acts on `orphaned`.
  */
-export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome: TerminalOutcome): Promise<boolean> {
+export async function applyTerminalSettlement(
+  ctx: MutationCtx,
+  reportedOutcome: TerminalOutcome,
+): Promise<TerminalSettlementResult> {
   const now = Date.now();
-  const outcome = await resolveTerminalOutcome(ctx, reportedOutcome);
+  const job = await ctx.db.get(reportedOutcome.jobId);
+  const outcome = resolveTerminalOutcome(job, reportedOutcome);
   const mutationLabel = MUTATION_LABEL_BY_KIND[outcome.kind];
 
   // Phase 1: resolve message + stream. Action-driven paths know the
@@ -507,7 +521,6 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
       })
     : undefined;
 
-  let applied = true;
   try {
     switch (outcome.kind) {
       case "completed": {
@@ -536,8 +549,7 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!completedJob) {
-          applied = false;
-          return applied;
+          return job ? "skipped" : "orphaned";
         }
         const finalContent = `${streamSnapshot?.content ?? message.content}${outcome.finalDelta}`;
         // Citation lint runs against the finalized content *before* the
@@ -596,8 +608,7 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!failedJob) {
-          applied = false;
-          return applied;
+          return job && message ? "skipped" : "orphaned";
         }
         if (message) {
           const streamedContent = joinStreamedText(streamSnapshot?.content ?? message.content, outcome);
@@ -641,8 +652,7 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
         // fills it, so content here means this reply was already settled.
         // Settling again would append `finalDelta` twice.
         if (message?.status === "cancelled" && message.content) {
-          applied = false;
-          return applied;
+          return "skipped";
         }
         const cancelledJob = await cancelActiveJob(ctx, {
           jobId: outcome.jobId,
@@ -654,13 +664,11 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
           estimatedCostUsd: outcome.usage?.costUsd,
         });
         if (!cancelledJob) {
-          const job = await ctx.db.get(outcome.jobId);
           if (job) {
             // Job exists in a different terminal state (completed /
             // failed). Leave it alone — re-patching the message would
             // overwrite that path's bubble copy.
-            applied = false;
-            return applied;
+            return "skipped";
           }
           logWarn("chat", "cancel_job_missing", {
             assistantMessageId: outcome.assistantMessageId,
@@ -746,8 +754,7 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
           errorMessage: outcome.errorMessage,
         });
         if (!failedJob) {
-          applied = false;
-          return applied;
+          return "skipped";
         }
         break;
       }
@@ -757,13 +764,23 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
     // statuses. Doing it last means a hypothetical settle failure
     // never blocks the message's terminal-state write, which is the
     // user-visible part of finalize. Stale recovery skips this
-    // entirely (see the per-kind comment above). Settle is a no-op for
-    // non-sandbox replies and for `costUsd === undefined`.
+    // entirely (see the per-kind comment above). Without usage this releases
+    // the budget reservation.
     if (outcome.kind !== "stale") {
+      if (!message) {
+        return "orphaned";
+      }
+      const groundSandbox = message.groundSandbox === true;
+      const thread = groundSandbox ? await ctx.db.get(message.threadId) : null;
       const usage = usageForChatRollup(outcome, message);
       await settleChatReplyUsage(ctx, {
         jobId: outcome.jobId,
-        assistantMessage: message,
+        assistantMessageId: outcome.assistantMessageId,
+        payer: {
+          ownerTokenIdentifier: message.ownerTokenIdentifier,
+          groundSandbox,
+          repositoryId: thread?.repositoryId ?? null,
+        },
         occurredAtMs: now,
         usage,
       });
@@ -773,7 +790,7 @@ export async function applyTerminalSettlement(ctx: MutationCtx, reportedOutcome:
       });
     }
 
-    return applied;
+    return "applied";
   } finally {
     if (stream) {
       await deleteMessageStreamState(ctx, stream._id);
@@ -892,6 +909,7 @@ export const markAssistantReplyRunning = internalMutation({
   returns: startedResultValidator,
   handler: async (ctx, args) => {
     const now = Date.now();
+    const message = await ctx.db.get(args.assistantMessageId);
     const runningJob = await markQueuedJobRunning(ctx, {
       jobId: args.jobId,
       expectedKind: "chat",
@@ -900,7 +918,22 @@ export const markAssistantReplyRunning = internalMutation({
       startedAt: now,
       leaseExpiresAt: now + CHAT_JOB_LEASE_MS,
     });
-    if (!runningJob) {
+    if (!runningJob || !message) {
+      if (runningJob) {
+        await failRunningJob(ctx, {
+          jobId: args.jobId,
+          expectedKind: "chat",
+          completedAt: now,
+          errorMessage: "Assistant message was deleted before the reply could start.",
+        });
+      }
+      // Only the action calling this can start the model, and it now exits, so
+      // nothing was or will be spent. Release here because Stop and the delete
+      // paths may have lost the message id that names the reservation.
+      const job = await ctx.db.get(args.jobId);
+      if (job?.status !== "running") {
+        await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(args.assistantMessageId));
+      }
       return { started: false as const };
     }
 
@@ -1285,8 +1318,8 @@ export const finalizeAssistantReply = internalMutation({
       ),
     ),
   },
-  handler: async (ctx, args) => {
-    await applyTerminalSettlement(ctx, {
+  handler: async (ctx, args): Promise<TerminalSettlementResult> => {
+    return await applyTerminalSettlement(ctx, {
       kind: "completed",
       threadId: args.threadId,
       assistantMessageId: args.assistantMessageId,
@@ -1324,8 +1357,8 @@ export const failAssistantReply = internalMutation({
     reasoningTokens: v.optional(v.number()),
     costUsd: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    await applyTerminalSettlement(ctx, {
+  handler: async (ctx, args): Promise<TerminalSettlementResult> => {
+    return await applyTerminalSettlement(ctx, {
       kind: "failed",
       assistantMessageId: args.assistantMessageId,
       jobId: args.jobId,
@@ -1360,8 +1393,8 @@ export const failAssistantReply = internalMutation({
  * so the action can distinguish "user explicitly cancelled" — which means
  * `cancelInFlightReply` already wrote the `cancelled` status to the assistant
  * message and the action just needs to bow out — from "job row was deleted by
- * a concurrent thread / repo cascade", which the action wants to surface as
- * a normal failure (so finalize / fail still runs and the lease is released).
+ * a concurrent repo cascade", where no row is left to patch and the action
+ * settles the usage through `settleOrphanedReplyUsage`.
  */
 export const getJobCancellationStatus = internalQuery({
   args: {
@@ -1438,8 +1471,8 @@ export const markAssistantReplyCancelled = internalMutation({
     reasoningTokens: v.optional(v.number()),
     costUsd: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    const applied = await applyTerminalSettlement(ctx, {
+  handler: async (ctx, args): Promise<TerminalSettlementResult> => {
+    const result = await applyTerminalSettlement(ctx, {
       kind: "cancelled",
       assistantMessageId: args.assistantMessageId,
       jobId: args.jobId,
@@ -1459,13 +1492,45 @@ export const markAssistantReplyCancelled = internalMutation({
     // (i.e. the job was active or missing — see the helper's contract
     // notes). A no-op against an already-terminal job is not a real
     // cancellation event and would clutter the audit trail.
-    if (applied) {
+    if (result === "applied") {
       logInfo("chat", "assistant_reply_cancelled", {
         assistantMessageId: args.assistantMessageId,
         jobId: args.jobId,
         hadPartialContent: Boolean(args.finalDelta && args.finalDelta.length > 0),
       });
     }
+    return result;
+  },
+});
+
+/**
+ * Settle the usage of a reply whose message or job was deleted mid-reply, with
+ * its conversation or repository.
+ *
+ * The message that named the owner may be gone, so the action passes the payer
+ * it read before the delete. It is absent only when the action never got that far,
+ * which also means the model was never called.
+ */
+export const settleOrphanedReplyUsage = internalMutation({
+  args: {
+    assistantMessageId: v.id("messages"),
+    jobId: v.id("jobs"),
+    payer: v.optional(replyPayerValidator),
+    inputTokens: v.optional(v.number()),
+    outputTokens: v.optional(v.number()),
+    cachedInputTokens: v.optional(v.number()),
+    reasoningTokens: v.optional(v.number()),
+    costUsd: v.optional(v.number()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args): Promise<null> => {
+    const { assistantMessageId, jobId, payer, ...usage } = args;
+    if (payer) {
+      await settleChatReplyUsage(ctx, { jobId, assistantMessageId, payer, occurredAtMs: Date.now(), usage });
+    } else {
+      await releaseUsageReservationInMutation(ctx, buildUsageSourceId.chatReply(assistantMessageId));
+    }
+    return null;
   },
 });
 

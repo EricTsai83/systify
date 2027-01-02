@@ -13,6 +13,7 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { insertTestRepository } from "../../test/convex/fixtures";
+import { peekSandboxDailyCostForRepository, peekSandboxDailyCostForUser } from "../lib/rateLimit";
 import { createRateLimitedTestConvex, type SystifyTestConvex } from "../../test/convex/harness";
 import { withPausedConvexScheduler } from "../../test/convex/scheduler";
 import { runAssistantReplySession } from "./replySession";
@@ -30,6 +31,10 @@ vi.mock("../lib/sandboxLiveness", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/sandboxLiveness")>()),
   ensureSandboxReady: mocks.ensureSandboxReady,
 }));
+vi.mock("../daytona", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../daytona")>()),
+  getSandboxFsClient: async () => ({}),
+}));
 
 const OWNER = "user|reply-cancel-budget";
 const RESERVATION_USD = 0.05;
@@ -38,7 +43,7 @@ type StreamPart =
   Awaited<ReturnType<MockLanguageModelV3["doStream"]>>["stream"] extends ReadableStream<infer Part> ? Part : never;
 
 /** A turn queued by the real send, under a hard cap that fits one reservation. */
-async function queueTurn(options: { groundSandbox?: boolean } = {}) {
+async function queueTurn(options: { attachRepository?: boolean; groundSandbox?: boolean; budgetUsd?: number } = {}) {
   const t = createRateLimitedTestConvex();
   await t.run(async (ctx) => {
     await ctx.db.insert("userAccessProfiles", {
@@ -54,13 +59,14 @@ async function queueTurn(options: { groundSandbox?: boolean } = {}) {
   await viewer.mutation(api.lib.userCost.updateViewerUsageProfile, {
     cycleAnchorDay: 1,
     timeZone: "UTC",
-    budgetUsd: RESERVATION_USD,
+    budgetUsd: options.budgetUsd ?? RESERVATION_USD,
     hardCapEnabled: true,
   });
-  const repositoryId = options.groundSandbox
-    ? await insertTestRepository(t, { ownerTokenIdentifier: OWNER, importStatus: "completed", defaultBranch: "main" })
-    : undefined;
-  const sandboxId = repositoryId ? await insertSandbox(t, repositoryId) : undefined;
+  const repositoryId =
+    options.attachRepository || options.groundSandbox
+      ? await insertTestRepository(t, { ownerTokenIdentifier: OWNER, importStatus: "completed", defaultBranch: "main" })
+      : undefined;
+  const sandboxId = repositoryId && options.groundSandbox ? await insertSandbox(t, repositoryId) : undefined;
   const ids = await withPausedConvexScheduler(
     async () =>
       await viewer.mutation(api.chat.send.sendMessageStartingNewThread, {
@@ -68,7 +74,7 @@ async function queueTurn(options: { groundSandbox?: boolean } = {}) {
         mode: "discuss",
         provider: "openai",
         modelName: "gpt-5.5",
-        ...(repositoryId ? { repositoryId, groundSandbox: true } : {}),
+        ...(repositoryId ? { repositoryId, groundSandbox: options.groundSandbox === true } : {}),
       }),
   );
   const args = {
@@ -77,12 +83,55 @@ async function queueTurn(options: { groundSandbox?: boolean } = {}) {
     assistantMessageId: ids.assistantMessageId,
     jobId: ids.jobId,
   };
+  const readTurn = async () =>
+    await t.run(async (ctx) => {
+      const period = await ctx.db.query("userUsageBudgetPeriods").unique();
+      const reservation = await ctx.db
+        .query("userUsageBudgetReservations")
+        .withIndex("by_sourceId", (q) => q.eq("sourceId", `message:${ids.assistantMessageId}`))
+        .unique();
+      return {
+        message: await ctx.db.get(ids.assistantMessageId),
+        job: await ctx.db.get(ids.jobId),
+        streams: await ctx.db.query("messageStreams").take(5),
+        chunks: await ctx.db.query("messageStreamChunks").take(5),
+        events: await ctx.db.query("userUsageEvents").take(5),
+        reservation: reservation?.status,
+        reservedUsd: period?.reservedUsd,
+        spentUsd: period?.spentUsd,
+      };
+    });
   return {
     t,
     args,
     sandboxId,
     stop: async () => await viewer.mutation(api.chat.cancel.cancelInFlightReply, { threadId: ids.threadId }),
     runAction: async () => await t.action(internal.chat.generation.generateAssistantReply, args),
+    deleteThread: async () =>
+      await withPausedConvexScheduler(
+        async () => await viewer.mutation(api.chat.threads.deleteThread, { threadId: ids.threadId }),
+      ),
+    enableSingleTurn: async () =>
+      await viewer.mutation(api.chat.threads.updateRepolessThreadAgentProfile, {
+        threadId: ids.threadId,
+        singleTurnEnabled: true,
+      }),
+    /** Removes the job as well as the conversation. */
+    deleteRepository: async () => {
+      if (!repositoryId) {
+        throw new Error("This turn has no repository");
+      }
+      await withPausedConvexScheduler(
+        async () => await t.mutation(internal.repositories.cascadeDeleteRepository, { repositoryId }),
+      );
+      const { job, message } = await readTurn();
+      expect({ job, message }).toEqual({ job: null, message: null });
+    },
+    dailyCents: async () =>
+      await t.run(async (ctx) => ({
+        user: spentCents(await peekSandboxDailyCostForUser(ctx, OWNER)),
+        repository: repositoryId ? spentCents(await peekSandboxDailyCostForRepository(ctx, repositoryId)) : 0,
+      })),
     sendAgain: async () =>
       await withPausedConvexScheduler(
         async () =>
@@ -92,25 +141,12 @@ async function queueTurn(options: { groundSandbox?: boolean } = {}) {
             mode: "discuss",
           }),
       ),
-    read: async () =>
-      await t.run(async (ctx) => {
-        const period = await ctx.db.query("userUsageBudgetPeriods").unique();
-        const reservation = await ctx.db
-          .query("userUsageBudgetReservations")
-          .withIndex("by_sourceId", (q) => q.eq("sourceId", `message:${ids.assistantMessageId}`))
-          .unique();
-        return {
-          message: await ctx.db.get(ids.assistantMessageId),
-          job: await ctx.db.get(ids.jobId),
-          streams: await ctx.db.query("messageStreams").take(5),
-          chunks: await ctx.db.query("messageStreamChunks").take(5),
-          events: await ctx.db.query("userUsageEvents").take(5),
-          reservation: reservation?.status,
-          reservedUsd: period?.reservedUsd,
-          spentUsd: period?.spentUsd,
-        };
-      }),
+    read: readTurn,
   };
+}
+
+function spentCents(budget: { capacityCents: number; remainingCents: number }) {
+  return budget.capacityCents - budget.remainingCents;
 }
 
 type Turn = Awaited<ReturnType<typeof queueTurn>>;
@@ -224,7 +260,10 @@ describe("Stop before the model starts returns the whole reservation", () => {
     await expect(turn.sendAgain()).resolves.toHaveProperty("jobId");
   });
 
-  test("while the gateway is still acquiring a slot for the request", async () => {
+  test.each([
+    { name: "and the poll notices", polled: true },
+    { name: "and the request would go out before the next poll", polled: false },
+  ])("while the gateway is still acquiring a slot for the request, $name", async ({ polled }) => {
     const turn = await queueTurn();
     await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
       assistantMessageId: turn.args.assistantMessageId,
@@ -247,7 +286,9 @@ describe("Stop before the model starts returns the whole reservation", () => {
         const result = await turn.t.mutation(ref, args);
         if (getFunctionName(ref) === "lib/rateLimit:acquireLlmConcurrency") {
           await turn.stop();
-          await noticed;
+          if (polled) {
+            await noticed;
+          }
         }
         return result;
       },
@@ -311,4 +352,256 @@ test("Stop after the model starts keeps the reservation until the reported usage
   await turn.stop();
   await settleAgain(turn);
   expect(await turn.read()).toEqual(state);
+});
+
+const USAGE = {
+  inputTokens: { total: 1_000, noCache: 1_000, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 10, text: 10, reasoning: undefined },
+};
+
+/** A model that runs `midway` once it is already answering. */
+function answerAfter(midway: (abortSignal: AbortSignal | undefined) => Promise<unknown>) {
+  mocks.doStream.mockImplementation(async ({ abortSignal }: { abortSignal?: AbortSignal }) => ({
+    stream: new ReadableStream<StreamPart>({
+      async start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        controller.enqueue({ type: "text-start", id: "1" });
+        controller.enqueue({ type: "text-delta", id: "1", delta: "Done." });
+        await midway(abortSignal);
+        if (abortSignal?.aborted) {
+          controller.error(abortSignal.reason);
+          return;
+        }
+        controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: undefined }, usage: USAGE });
+        controller.close();
+      },
+    }),
+  }));
+}
+
+/** Like `expectFullRefund`, for a reply whose message no longer exists. */
+async function expectDeletedReplyRefunded(turn: Turn) {
+  expect(await turn.read()).toMatchObject({
+    message: null,
+    streams: [],
+    events: [],
+    reservation: "released",
+    reservedUsd: 0,
+    spentUsd: 0,
+  });
+}
+
+async function expectDeletedReplyChargedOnce(turn: Turn) {
+  const state = await turn.read();
+  expect(state).toMatchObject({
+    message: null,
+    streams: [],
+    events: [{ ownerTokenIdentifier: OWNER, inputTokens: 1_000, outputTokens: 10 }],
+    reservation: "settled",
+    reservedUsd: 0,
+  });
+  expect(state.events).toHaveLength(1);
+  expect(state.events[0].costUsd).toBeGreaterThan(0);
+  expect(state.spentUsd).toBeCloseTo(state.events[0].costUsd, 10);
+  await settleAgain(turn);
+  expect(await turn.read()).toMatchObject({
+    events: state.events,
+    reservation: "settled",
+    reservedUsd: 0,
+    spentUsd: state.spentUsd,
+  });
+}
+
+describe("a reply whose conversation is deleted still settles its reservation", () => {
+  test.each(["finishes", "fails"] as const)(
+    "stopped and deleted while the sandbox is prepared, and preparation %s",
+    async (ending) => {
+      const turn = await queueTurn({ groundSandbox: true });
+      mocks.ensureSandboxReady.mockImplementation(async () => {
+        await turn.stop();
+        await turn.deleteThread();
+        if (ending === "fails") {
+          throw new Error("Sandbox unavailable");
+        }
+        return { sandboxId: turn.sandboxId, remoteId: "remote", repoPath: "/workspace/repo" };
+      });
+
+      await turn.runAction();
+
+      expect(mocks.ensureSandboxReady).toHaveBeenCalled();
+      expect(mocks.doStream).not.toHaveBeenCalled();
+      await expectDeletedReplyRefunded(turn);
+    },
+  );
+
+  test.each([
+    { stopped: false, groundSandbox: false },
+    { stopped: true, groundSandbox: false },
+    { stopped: false, groundSandbox: true },
+    { stopped: true, groundSandbox: true },
+  ])(
+    "deleted after the model starts (stopped: $stopped, sandbox: $groundSandbox)",
+    async ({ stopped, groundSandbox }) => {
+      const turn = await queueTurn({ groundSandbox });
+      mocks.ensureSandboxReady.mockResolvedValue({
+        sandboxId: turn.sandboxId,
+        remoteId: "remote",
+        repoPath: "/workspace/repo",
+      });
+      answerAfter(async () => {
+        if (stopped) {
+          await turn.stop();
+        }
+        await turn.deleteThread();
+        // The model is already spending, so deleting must not refund.
+        expect(await turn.read()).toMatchObject({ message: null, reservation: "reserved" });
+      });
+
+      await turn.runAction();
+
+      expect((await turn.read()).job?.status).toBe(stopped ? "cancelled" : "failed");
+      await expectDeletedReplyChargedOnce(turn);
+      const { user, repository } = await turn.dailyCents();
+      expect(user > 0).toBe(groundSandbox);
+      expect(repository > 0).toBe(groundSandbox);
+    },
+  );
+
+  test("charged when the first attempt to settle the usage fails", async () => {
+    const turn = await queueTurn();
+    const { assistantMessageId, jobId } = turn.args;
+    await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, { assistantMessageId, jobId });
+    answerAfter(turn.deleteThread);
+    let attempts = 0;
+    const ctx = {
+      runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => turn.t.query(ref, args),
+      runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
+        if (getFunctionName(ref) === "chat/streaming:settleOrphanedReplyUsage" && (attempts += 1) === 1) {
+          throw new Error("Lost connection");
+        }
+        return await turn.t.mutation(ref, args);
+      },
+    } as unknown as ActionCtx;
+
+    await runAssistantReplySession(ctx, turn.args);
+
+    expect(attempts).toBe(2);
+    await expectDeletedReplyChargedOnce(turn);
+  });
+
+  test.each([
+    { name: "stopped before the action starts", stopFirst: true },
+    { name: "stopped after the action found nothing to answer", stopFirst: false },
+  ])("cleared by single-turn mode while queued, $name", async ({ stopFirst }) => {
+    const turn = await queueTurn();
+    await turn.enableSingleTurn();
+    expect((await turn.read()).message).toBeNull();
+
+    if (stopFirst) {
+      await turn.stop();
+      await turn.runAction();
+    } else {
+      await turn.runAction();
+      await turn.stop();
+    }
+
+    expect(mocks.doStream).not.toHaveBeenCalled();
+    await expectDeletedReplyRefunded(turn);
+    await expect(turn.sendAgain()).resolves.toHaveProperty("jobId");
+  });
+});
+
+describe("a reply whose job is deleted with its repository still settles its reservation", () => {
+  test("while queued", async () => {
+    const turn = await queueTurn({ attachRepository: true });
+    await turn.deleteRepository();
+    await turn.runAction();
+    expect(mocks.doStream).not.toHaveBeenCalled();
+    await expectDeletedReplyRefunded(turn);
+  });
+
+  test("before the action has read the conversation", async () => {
+    const turn = await queueTurn({ attachRepository: true });
+    const { assistantMessageId, jobId } = turn.args;
+    await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, { assistantMessageId, jobId });
+    await turn.deleteRepository();
+    await turn.t.action(async (ctx) => await runAssistantReplySession(ctx, turn.args));
+    expect(mocks.doStream).not.toHaveBeenCalled();
+    await expectDeletedReplyRefunded(turn);
+  });
+
+  test("after the model starts, when the action notices and aborts it", async () => {
+    const turn = await queueTurn({ attachRepository: true });
+    answerAfter(async (abortSignal) => {
+      await turn.deleteRepository();
+      await new Promise((resolve) => abortSignal?.addEventListener("abort", resolve));
+    });
+    await turn.runAction();
+    // The aborted request reported no usage, so there is nothing to charge.
+    await expectDeletedReplyRefunded(turn);
+  });
+
+  test("after the model starts, when the reply finishes before the action notices", async () => {
+    const turn = await queueTurn({ attachRepository: true });
+    answerAfter(turn.deleteRepository);
+    await turn.runAction();
+    await expectDeletedReplyChargedOnce(turn);
+  });
+});
+
+describe("Stop with an older reply that lost its lease", () => {
+  /** An unfinished reply, its lease expired, and a newer one in the same thread. */
+  async function queueSecondTurn() {
+    const turn = await queueTurn({ budgetUsd: RESERVATION_USD * 2 });
+    const { assistantMessageId, jobId } = turn.args;
+    await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, { assistantMessageId, jobId });
+    await turn.t.run(async (ctx) => await ctx.db.patch(jobId, { leaseExpiresAt: Date.now() - 1 }));
+    const second = await turn.sendAgain();
+    if (!("jobId" in second)) {
+      throw new Error("The second message was not queued");
+    }
+    return { turn, second };
+  }
+
+  test.each([
+    { name: "queued", running: false, oldLeaseRefreshed: false },
+    { name: "running", running: true, oldLeaseRefreshed: false },
+    { name: "queued, and the old action wakes up and renews its lease", running: false, oldLeaseRefreshed: true },
+    { name: "running, and the old action wakes up and renews its lease", running: true, oldLeaseRefreshed: true },
+  ])("stops the newer reply while it is $name", async ({ running, oldLeaseRefreshed }) => {
+    const { turn, second } = await queueSecondTurn();
+    if (running) {
+      await turn.t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
+        assistantMessageId: second.assistantMessageId,
+        jobId: second.jobId,
+      });
+    }
+    if (oldLeaseRefreshed) {
+      await turn.t.run(async (ctx) => {
+        await ctx.db.patch(turn.args.jobId, { leaseExpiresAt: Date.now() + 60 * 60_000 });
+      });
+    }
+
+    expect(await turn.stop()).toMatchObject({ cancelled: true, jobId: second.jobId });
+
+    const state = await turn.t.run(async (ctx) => ({
+      secondJob: await ctx.db.get(second.jobId),
+      secondMessage: await ctx.db.get(second.assistantMessageId),
+    }));
+    expect(state).toMatchObject({ secondJob: { status: "cancelled" }, secondMessage: { status: "cancelled" } });
+    // The old reply is untouched. A queued reply is refunded here, a running one by its action.
+    expect(await turn.read()).toMatchObject({
+      job: { status: "running" },
+      reservation: "reserved",
+      reservedUsd: running ? RESERVATION_USD * 2 : RESERVATION_USD,
+    });
+  });
+
+  test("still stops an expired reply when it is the only one left", async () => {
+    const { turn, second } = await queueSecondTurn();
+    await turn.stop();
+    expect(await turn.stop()).toMatchObject({ cancelled: true, jobId: turn.args.jobId });
+    expect(await turn.stop()).toEqual({ cancelled: false });
+    expect(second.jobId).not.toBe(turn.args.jobId);
+  });
 });
