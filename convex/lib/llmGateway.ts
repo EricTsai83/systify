@@ -864,12 +864,13 @@ function normalizeGenerateUsage(
  * AI SDK v6 surfaces cache + reasoning splits structurally on
  * `LanguageModelUsage.inputTokenDetails` /
  * `outputTokenDetails`. We map those directly into
- * `NormalizedUsage` so pricing sees non-overlapping segments:
+ * `NormalizedUsage`. Input segments do not overlap; reasoning is a
+ * subset of output:
  *
  *   - `inputTokens`        ← `noCacheTokens` (uncached prompt)
  *   - `cachedInputTokens`  ← `cacheReadTokens`
  *   - `cacheWriteTokens`   ← `cacheWriteTokens` (Anthropic)
- *   - `outputTokens`       ← top-level `outputTokens`
+ *   - `outputTokens`       ← top-level `outputTokens` (includes reasoning)
  *   - `reasoningTokens`    ← `outputTokenDetails.reasoningTokens`
  *
  * The `providerMetadata` argument is currently unused — kept on the

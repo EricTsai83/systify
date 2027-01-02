@@ -290,6 +290,29 @@ function buildCallCtx(overrides?: Partial<LlmCallContext>): LlmCallContext {
   };
 }
 
+describe("generateViaGateway — cost", () => {
+  test("bills cached input and reasoning output once each", async () => {
+    const result = buildOkGenerateResult();
+    vi.mocked(generateText).mockResolvedValueOnce({
+      ...result,
+      totalUsage: {
+        inputTokens: 1_200,
+        outputTokens: 400,
+        inputTokenDetails: { noCacheTokens: 900, cacheReadTokens: 300, cacheWriteTokens: undefined },
+        outputTokenDetails: { textTokens: 350, reasoningTokens: 50 },
+      },
+    } as unknown as typeof result);
+    const t = createTestHarness();
+    const { usage, costUsd } = await t.action(async (ctx) => {
+      const { usage, costUsd } = await generateViaGateway(ctx, buildCallCtx(), { system: "s", prompt: "p" });
+      return { usage, costUsd };
+    });
+    expect(usage).toMatchObject({ inputTokens: 900, cachedInputTokens: 300, outputTokens: 400, reasoningTokens: 50 });
+    // gpt-5.5: 900 @ $5/M + 300 @ $0.50/M + 400 @ $30/M
+    expect(costUsd).toBeCloseTo(0.01665, 10);
+  });
+});
+
 describe("generateViaGateway — provider dispatch (#1)", () => {
   test("provider=openai routes through @ai-sdk/openai factory", async () => {
     vi.mocked(generateText).mockResolvedValueOnce(buildOkGenerateResult());

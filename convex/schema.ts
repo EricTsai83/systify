@@ -1124,10 +1124,10 @@ export default defineSchema({
      *   - `estimatedCachedInputTokens` — provider's `cacheReadTokens` slice
      *     of the prompt. Priced at the cache-read tier; already excluded
      *     from `estimatedInputTokens` (the uncached portion).
-     *   - `estimatedReasoningTokens` — extended-thinking tokens for reasoning
-     *     models. Charged at the output rate today but tracked separately
-     *     so dashboards can answer "how much of this user's spend is
-     *     reasoning vs. output text?".
+     *   - `estimatedReasoningTokens` — reasoning portion of
+     *     `estimatedOutputTokens` (already included there, so never add the
+     *     two). Kept so dashboards can answer "how much of this user's
+     *     spend is reasoning vs. output text?".
      *
      * Both optional and only written when the model surfaced the breakdown.
      */

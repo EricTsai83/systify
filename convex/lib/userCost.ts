@@ -100,6 +100,8 @@ interface UsageDelta {
 /**
  * Per-bucket money + token accumulator. Reused across every grouping
  * dimension so the shape stays consistent for downstream consumers.
+ * Token fields follow `NormalizedUsage`: `reasoningTokens` is the
+ * reasoning portion of `outputTokens`, not an addition to it.
  */
 export interface CostBucket {
   usd: number;
@@ -256,14 +258,9 @@ function stableShardForKey(key: string): number {
   return (hash >>> 0) % USAGE_ROLLUP_SHARD_COUNT;
 }
 
+/** `reasoningTokens` is left out because `outputTokens` already includes it. */
 function tokenTotal(bucket: CostBucket): number {
-  return (
-    bucket.inputTokens +
-    bucket.outputTokens +
-    bucket.cachedInputTokens +
-    bucket.cacheWriteTokens +
-    bucket.reasoningTokens
-  );
+  return bucket.inputTokens + bucket.outputTokens + bucket.cachedInputTokens + bucket.cacheWriteTokens;
 }
 
 function hasRecordableUsage(args: {

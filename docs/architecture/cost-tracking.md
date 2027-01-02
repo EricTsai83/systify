@@ -29,9 +29,10 @@ etc.). Each entry carries:
   is exposed via `cachedPromptTokens`. Both providers flow through this field.
 - `cacheWritePerMillion` (optional, Anthropic-only) — premium ~125% of input for
   populating the cache.
-- `reasoningPerMillion` (optional) — separate tier for reasoning tokens.
-  Currently absent on all rows so the math falls back to the output rate
-  (OpenAI's published behavior).
+- `reasoningPerMillion` (optional) — separate rate for the reasoning portion of
+  `outputTokens`. It replaces the output rate for those tokens and is never
+  charged on top. Currently absent on all rows, so all output bills at the
+  output rate (OpenAI's and Anthropic's published behavior).
 - Embedding rows (`openai:text-embedding-3-small`, `openai:text-embedding-3-large`)
   carry only `inputPerMillion` with `outputPerMillion: 0`. Embedding APIs return
   vectors, not generated tokens, so `estimateCostUsd` zeroes the output line
@@ -69,6 +70,12 @@ Anthropic's explicit cache reads flow through this single field. Anthropic
 cache writes are captured separately via
 `sdkUsage.inputTokenDetails.cacheWriteTokens` (mapped to
 `NormalizedUsage.cacheWriteTokens`); there is no OpenAI analog today.
+
+`outputTokens` is the provider's billed output total and already includes
+reasoning. `reasoningTokens` is the reasoning portion of that total, so nothing
+may add the two together. `@ai-sdk/anthropic` does not report the portion, so it
+is `undefined` on Anthropic calls even though thinking is inside `outputTokens`.
+
 `providerMetadata` is currently passed through unused — kept on the
 `normalizeUsage` signature so a future provider-specific counter can land
 without a call-site change.
@@ -79,7 +86,8 @@ without a call-site change.
 
 - `estimatedInputTokens`, `estimatedOutputTokens`
 - `estimatedCachedInputTokens`, `estimatedReasoningTokens` — prompt-cache /
-  reasoning breakdown for analytics dashboards
+  reasoning breakdown for analytics dashboards (reasoning is part of
+  `estimatedOutputTokens`)
 - `estimatedCostUsd` — USD computed from the gateway's `finalCostUsd` promise
 - `provider`, `modelName` — pinned at message insertion so a later model picker
   change does not retroactively re-attribute a finished reply
