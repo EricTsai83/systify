@@ -9,5 +9,12 @@
   "dependencies": {
     "deepsec": "^2.0.12",
     "zod": "^4.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@vercel/sandbox>zod": "^4.6.6",
+      "deepsec>minimatch": "^11.0.25",
+      "deepsec>tar": "^8.2.2"
+    }
   }
 }
