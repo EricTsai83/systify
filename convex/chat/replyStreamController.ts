@@ -316,10 +316,8 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
     }
   };
 
-  const runPollTick = async (): Promise<void> => {
-    if (pollingStopped) {
-      return;
-    }
+  /** For a reply that is already under way: a failed check must not end it, the next poll retries. */
+  const tryCheckCancellation = async (): Promise<void> => {
     try {
       await checkCancellation();
     } catch (error) {
@@ -329,6 +327,13 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  };
+
+  const runPollTick = async (): Promise<void> => {
+    if (pollingStopped) {
+      return;
+    }
+    await tryCheckCancellation();
     if (!wasCancelled && !generationAborted) {
       schedulePoll();
     }
@@ -370,16 +375,16 @@ export function createReplyStreamController(ctx: ActionCtx, controllerArgs: Repl
           stopWhen: stepCountIs(SANDBOX_STEP_BUDGET),
           reasoningEffort: args.modelChoice.reasoningEffort,
           prepareStep: async ({ stepNumber }) => {
+            // The SDK awaits this right before every model request, so a Stop since
+            // the last poll aborts the request unsent. This costs one small query
+            // per request. A Stop that commits after the query has read the job
+            // still lets the request out; the poll then aborts it.
             if (stepNumber === 0) {
-              // The SDK awaits this right before the first request, so a Stop
-              // since the last poll aborts it unsent. This costs one small query
-              // per reply; if that query fails, the reply fails without sending.
-              // A Stop that commits after the query has read the job still lets
-              // the request out; the poll then aborts it. Later steps rely on
-              // the poll alone: the reply has already spent by then.
+              // Nothing is spent yet, so if the query fails, fail without sending.
               await checkCancellation();
               return undefined;
             }
+            await tryCheckCancellation();
             const remaining = SANDBOX_STEP_BUDGET - stepNumber;
             return {
               system: `${args.systemPrompt}\n\n[Tool-budget reminder: you have used ${stepNumber} of ${SANDBOX_STEP_BUDGET} tool steps; ${remaining} remain. If your evidence is already sufficient, write the final answer now instead of taking another tool step.]`,

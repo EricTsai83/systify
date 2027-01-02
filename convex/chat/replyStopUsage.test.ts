@@ -233,9 +233,11 @@ test.each([
 });
 
 test.each([
-  { name: "while the next step is writing", duringToolWrite: false },
-  { name: "while a tool result is being saved", duringToolWrite: true },
-])("finished tool steps keep their reported usage when stopped $name", async ({ duringToolWrite }) => {
+  { name: "while the next step is writing", stopDuring: "nextStep", requests: 2 },
+  { name: "while a tool result is being saved", stopDuring: "toolWrite", requests: 2 },
+  { name: "while a tool is running, before the next request", stopDuring: "tool", requests: 1 },
+  { name: "after a failed check between steps", stopDuring: "nextStep", requests: 2, checkFails: true },
+])("finished tool steps keep their reported usage when stopped $name", async ({ stopDuring, requests, checkFails }) => {
   const t = createRateLimitedTestConvex();
   const ids = await seedReply(t);
   await t.mutation(internal.chat.streaming.markAssistantReplyRunning, {
@@ -243,16 +245,23 @@ test.each([
     jobId: ids.jobId,
   });
   let calls = 0;
+  let notifySecondCall = () => {};
+  const secondCallSent = new Promise<void>((resolve) => {
+    notifySecondCall = resolve;
+  });
   let notifyAborted = () => {};
   const secondCallAborted = new Promise<void>((resolve) => {
     notifyAborted = resolve;
   });
   mocks.model = new MockLanguageModelV3({
     doStream: async ({ abortSignal }) => {
+      // Like `fetch`, an already aborted signal rejects before anything is sent.
+      abortSignal?.throwIfAborted();
       calls += 1;
       if (calls === 2) {
+        notifySecondCall();
         abortSignal?.addEventListener("abort", notifyAborted);
-        const onSent = async () => (duringToolWrite ? undefined : await stop(t, ids.threadId));
+        const onSent = async () => (stopDuring === "nextStep" ? await stop(t, ids.threadId) : undefined);
         return { stream: hangingStream(textParts(TEXT), abortSignal, onSent) };
       }
       const chunks: StreamPart[] = [
@@ -272,17 +281,31 @@ test.each([
     },
   });
   const tools: ToolSet = {
-    read: tool({ inputSchema: z.object({}), execute: async () => "file contents" }),
+    read: tool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        if (stopDuring === "tool") {
+          await stop(t, ids.threadId);
+        }
+        return "file contents";
+      },
+    }),
   };
   const ctx = {
-    runQuery: (ref: FunctionReference<"query">, args: Record<string, unknown>) => t.query(ref, args),
+    runQuery: async (ref: FunctionReference<"query">, args: Record<string, unknown>) => {
+      if (checkFails && calls === 1) {
+        throw new Error("Lost connection");
+      }
+      return await t.query(ref, args);
+    },
     runMutation: async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
       if (
-        duringToolWrite &&
+        stopDuring === "toolWrite" &&
         getFunctionName(ref) === "chat/streaming:appendAssistantToolCallEvent" &&
         args.type === "end"
       ) {
-        // The SDK reads ahead, so the next step is already running by now.
+        // The SDK reads ahead, so the next request goes out during this write.
+        await secondCallSent;
         await stop(t, ids.threadId);
         await secondCallAborted;
       }
@@ -302,9 +325,10 @@ test.each([
   });
   controller.stopCancellationPolling();
 
-  const inputTokens = 400 + utf8Tokens("System promptUser prompt");
-  const outputTokens = 90 + utf8Tokens(TEXT);
-  expect(calls).toBe(2);
+  const cutOffStep = requests === 2;
+  const inputTokens = 400 + (cutOffStep ? utf8Tokens("System promptUser prompt") : 0);
+  const outputTokens = 90 + (cutOffStep ? utf8Tokens(TEXT) : 0);
+  expect(calls).toBe(requests);
   expect(outcome.kind).toBe("cancelled");
   expect(outcome.usage).toMatchObject({ inputTokens, outputTokens, cachedInputTokens: 600 });
   expect(outcome.usage.reasoningTokens).toBeUndefined();

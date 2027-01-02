@@ -300,10 +300,12 @@ partial cost too — better partial-pretty-good than none-at-all.
 `cancelInFlightReply` settles a job that is still queued, and the action settles
 one that is already running. A running job is never settled by the Stop mutation
 itself, because the model may already be spending. The action checks for a Stop
-once a second, and once more right before the first model request. A Stop that
-commits after that last check has read the job can still let the request out. The
-next poll aborts it, and if the provider has already started responding, the
-estimate above is charged. Requests between tool steps rely on the poll alone.
+once a second, and once more right before every model request, including the
+ones between tool steps. A Stop that commits after that check has read the job
+can still let the request out. The next poll aborts it, and if the provider has
+already started responding, the estimate above is charged. If the check itself
+fails, the first request is not sent; a later one is, because failing a reply
+that is under way would lose the usage of its finished steps.
 
 **Conversation deleted before its reply settles.** Deleting never refunds,
 because the model may already be spending. The action settles when it ends, as
